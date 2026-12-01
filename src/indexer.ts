@@ -1,7 +1,7 @@
 import { EventEmitter } from 'events';
 import {
   T, V4_MANAGERS, V4_HOOKS, FACTORIES, Kind, LIVE_TOPICS, NATIVE, QUOTES, STABLES, HYPE_LIKE, MONTRA_LAUNCHER,
-  BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE, ELEOS_LAUNCHER, RPC_WSS, WS_SUB_HEADS, WS_COALESCE_MS, RECON_MS, TRANSFER_POLL_MS,
+  BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE, ELEOS_LAUNCHER, MONTRA_HOOK, MONTRA_GRAD_TICKS, RPC_WSS, WS_SUB_HEADS, WS_COALESCE_MS, RECON_MS, TRANSFER_POLL_MS,
 } from './config';
 import { ChainWS } from './chainws';
 import { rpcPhase, markLive, withPrio } from './rpc';
@@ -30,7 +30,8 @@ export interface Pool {
   rr0?: number; rr1?: number; realOk?: boolean; // v4 real reserves (raw), tracked from Initialize onwards
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
   mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
-  migAt?: number; seenMs?: number; pending?: Log[]; announce?: boolean;
+  migAt?: number; seenMs?: number;
+  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; // grad*: Montra launchpad graduation
 }
 
 interface Holders { hint: number; bal: Map<string, bigint>; state: 'queued' | 'loading' | 'ready' | 'failed'; buf: Log[]; count: number; top10: number | null; topAt: number; }
@@ -66,9 +67,10 @@ export class Indexer extends EventEmitter {
       id, kind: 'v4', dex: V4_MANAGERS[pm], lp: V4_HOOKS[hooks] || null, src: pm,
       t0: addr(l.topics[2]), t1: addr(l.topics[3]), fee: Number(u(word(l.data, 0))), ts: Number(sN(word(l.data, 1), 24)), hooks,
       cB: parseInt(l.blockNumber, 16), cT: parseInt(l.blockTimestamp || '0', 16), creator: null,
-      sqrtP: Number(u(word(l.data, 3))), L: 0, pq: 0, pu: 0, mc: 0, liq: 0, lastT: 0, lastB: 0,
+      sqrtP: Number(u(word(l.data, 3))), sqrt0: Number(u(word(l.data, 3))), L: 0, pq: 0, pu: 0, mc: 0, liq: 0, lastT: 0, lastB: 0,
     };
     const m = this.montra.get(id); if (m) { p.creator = m.creator; p.lp = 'Montra'; }
+    const g = this.pendingGrad.get(id); if (g) { p.grad = g; p.mprog = 10000; this.pendingGrad.delete(id); }
     this.pools.set(id, p); return p;
   }
   private regFactory(l: Log): Pool | null {
@@ -225,7 +227,7 @@ export class Indexer extends EventEmitter {
   }
 
   /** Resolve base/quote orientation once token metadata is known. */
-  private prepare(p: Pool): boolean {
+  prepare(p: Pool): boolean {
     if (p.ready) return true;
     const a = this.tokens.get(p.t0), b = this.tokens.get(p.t1);
     if (!a || !b) return false;
@@ -261,14 +263,12 @@ export class Indexer extends EventEmitter {
       const r0 = (p.rr0 || 0) / 10 ** d0, r1 = (p.rr1 || 0) / 10 ** d1;
       const baseAmt = p.baseIs0 ? r0 : r1, quoteAmt = p.baseIs0 ? r1 : r0;
       p.liq = baseAmt * p.pu + quoteAmt * qu;
-      if (!p.migAt && !p.excluded && p.lastT && p.mc <= PULSE.MAX_MC_LIQ * Math.max(p.liq, 1) && (p.liq >= PULSE.MIGRATE_LIQ || (p.mc >= PULSE.MIGRATE_MC && p.liq >= PULSE.MIGRATE_MIN_LIQ))) p.migAt = p.lastT;
       return;
     } else if (p.L && p.sqrtP) { // active virtual reserves: x = L/sqrtP, y = L*sqrtP
       const r = p.sqrtP / Q96;
       quoteReserve = p.baseIs0 ? (p.L * r) / 10 ** d1 : (p.L / r) / 10 ** d0;
     }
     p.liq = 2 * quoteReserve * qu;
-    if (!p.migAt && !p.excluded && p.lastT && p.mc <= PULSE.MAX_MC_LIQ * Math.max(p.liq, 1) && (p.liq >= PULSE.MIGRATE_LIQ || (p.mc >= PULSE.MIGRATE_MC && p.liq >= PULSE.MIGRATE_MIN_LIQ))) p.migAt = p.lastT;
   }
 
   // ---------------- anchor (quote USD) prices ----------------
@@ -354,6 +354,7 @@ export class Indexer extends EventEmitter {
       const t = l.topics[0];
       if (t === T.MONTRA_LAUNCH) this.regMontra(l);
       else if (t === T.ELEOS_LAUNCH) this.regEleos(l);
+      else if (t === T.MONTRA_GRAD) this.onGrad(l);
       else if (t === T.V4_INIT) { if (!this.pools.has(l.topics[1].toLowerCase())) { const p = this.regV4(l); if (p) { p.seenMs = seen; p.realOk = true; p.rr0 = 0; p.rr1 = 0; newPools.push(p); } } }
       else if (t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL) {
         const before = this.pools.size; const p = this.regFactory(l); if (p && this.pools.size > before) { p.seenMs = seen; newPools.push(p); }
@@ -748,6 +749,64 @@ export class Indexer extends EventEmitter {
     return { evicted, holdersDropped, posTrimmed, rssMb };
   }
 
+
+  // ---------------- launchpad graduation (Montra) ----------------
+  pendingGrad = new Map<string, number>();
+  /** Montra LaunchHook Graduated(poolId): the only thing that puts a pool in Migrated. */
+  onGrad(l: Log) {
+    if (l.address.toLowerCase() !== MONTRA_HOOK || l.topics.length < 2) return;
+    const id = l.topics[1].toLowerCase(); const ts = parseInt(l.blockTimestamp || '0', 16) || nowS();
+    const p = this.pools.get(id);
+    if (p) { if (!p.grad || ts < p.grad) p.grad = ts; p.mprog = 10000; if (!p.lp) p.lp = 'Montra'; return; }
+    if (this.pendingGrad.size > 2000) this.pendingGrad.delete(this.pendingGrad.keys().next().value as string);
+    this.pendingGrad.set(id, ts);
+  }
+  isMontra(p: Pool) { return p.hooks === MONTRA_HOOK; }
+  /** Montra progress to the graduation line in bps (same definition as Montra's progressBps: sqrt-price distance). */
+  progressBps(p: Pool): number | null {
+    if (!this.isMontra(p)) return null;
+    if (p.grad) return 10000;
+    if (p.sqrt0 && p.sqrtP && p.base) {
+      const r = p.baseIs0 ? p.sqrtP / p.sqrt0 : p.sqrt0 / p.sqrtP; const top = 1.0001 ** (MONTRA_GRAD_TICKS / 2) - 1;
+      if (isFinite(r) && r > 0) return Math.max(0, Math.min(9999, Math.round(((r - 1) / top) * 1e4)));
+    }
+    return p.mprog ?? null;
+  }
+  /** Graduation-line price in quote units per token (Montra), or null when the opening price is unknown. */
+  gradPq(p: Pool): number | null {
+    if (!this.isMontra(p) || !p.base) return null;
+    if (p.sqrt0) { const open = this.priceFromSqrt(p, p.sqrt0); if (open > 0) return open * 1.0001 ** MONTRA_GRAD_TICKS; }
+    return p.gradPq ?? null;
+  }
+  gradMcUsd(p: Pool): number | null {
+    const g = this.gradPq(p); const bt = p.base ? this.tokens.get(p.base) : undefined; const qu = this.quoteUsd.get(p.quote!) || 0;
+    return g && bt && qu ? g * bt.supply * qu : null;
+  }
+  pqAtTick(p: Pool, tick: number) { return this.priceFromSqrt(p, Math.sqrt(1.0001 ** tick) * Q96); }
+  /** Register + prepare pools graduated on Montra that this process has not seen (e.g. older than the backfill window). */
+  async adopt(cards: { poolId: string; price?: string | null; graduatedAt?: number | null }[]) {
+    const ids = cards.map(c => c.poolId.toLowerCase()).filter(id => !this.pools.has(id));
+    if (ids.length) await this.resolveV4(ids);
+    const need: string[] = [];
+    for (const c of cards) { const p = this.pools.get(c.poolId.toLowerCase()); if (p && !p.ready) need.push(p.t0, p.t1); }
+    if (need.length) await this.ensureTokens(need).catch(() => {});
+    for (const c of cards) {
+      const p = this.pools.get(c.poolId.toLowerCase()); if (!p) continue;
+      if (c.graduatedAt && (!p.grad || c.graduatedAt / 1000 < p.grad)) { p.grad = Math.floor(c.graduatedAt / 1000); p.mprog = 10000; }
+      if (!p.ready) this.prepare(p);
+      if (p.ready && !p.pq && c.price) { const pq = Number(c.price); if (pq > 0) { p.pq = pq; p.pu = pq * (this.quoteUsd.get(p.quote!) || 0); this.mark(p); } }
+    }
+  }
+  /** Top-10 holders (pool/hook/burn excluded) that this server saw trade: average buy / sell price in USD. */
+  topAvg(p: Pool) {
+    const h = this.holders.get(p.base!); const tok = this.tokens.get(p.base!); if (!h || h.state !== 'ready' || !tok || !p.pos) return null;
+    const excl = new Set<string>([p.src, p.id, ...Object.keys(V4_MANAGERS), MONTRA_LAUNCHER, ...DEAD]); if (p.hooks) excl.add(p.hooks);
+    const top = [...h.bal.entries()].filter(([a]) => !excl.has(a)).sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, 10);
+    let b = 0, bu = 0, s = 0, su = 0, n = 0;
+    for (const [a] of top) { const ps = p.pos.get(a); if (!ps) continue; n++; b += ps.b; bu += ps.bu; s += ps.s; su += ps.su; }
+    return { n, avgBuy: b > 0 ? bu / b : null, avgSell: s > 0 ? su / s : null, avgBuyMc: b > 0 ? (bu / b) * tok.supply : null, avgSellMc: s > 0 ? (su / s) * tok.supply : null };
+  }
+
   row(p: Pool) {
     const bt = this.tokens.get(p.base!)!, qt = this.tokens.get(p.quote!)!;
     const w5 = this.windowStats(p, 5), w1 = this.windowStats(p, 60), w24 = this.windowStats(p, 1440);
@@ -765,8 +824,9 @@ export class Indexer extends EventEmitter {
       ch5m: rnd(this.change(p, 300)), ch1h: rnd(this.change(p, 3600)), ch24h: rnd(this.change(p, 86400)),
       fees24h: r2(w24.vol * (p.fee || 0) / 1e6),
       traders: p.makers?.size || 0, holders: hi.holders, top10: rnd(hi.top10), dev: rnd(hi.dev), devAddr: p.creator,
-      lastTrade: p.lastT, migratedAt: p.migAt || null,
-      progress: Math.min(100, r2((p.mc / PULSE.MIGRATE_MC) * 100)),
+      lastTrade: p.lastT, migratedAt: p.grad || null, launchpad: p.lp, graduatedAt: p.grad || null,
+      progress: (() => { const b = this.progressBps(p); return b === null ? null : b / 100; })(),
+      feesQ: p.feeQ ?? null, feesUsd: p.feeQ != null ? r2(p.feeQ * (this.quoteUsd.get(p.quote!) || 0)) : null, gradMc: rnd(this.gradMcUsd(p)),
     };
   }
 
@@ -775,23 +835,18 @@ export class Indexer extends EventEmitter {
     const now = nowS(); const nw: Pool[] = [], st: Pool[] = [], mg: Pool[] = [];
     for (const p of this.pools.values()) {
       if (!p.ready || p.excluded || !p.pq) continue;
+      if (!p.lp) continue; // Pulse lists launchpad coins only (Montra / Eleos / Ascend); plain pools stay searchable
       const age = now - p.cT;
-      const migrated = !!p.migAt;
-      if (migrated) { if (now - (p.migAt || 0) < PULSE.MIGRATED_MAX_AGE_S || age < PULSE.MIGRATED_MAX_AGE_S) mg.push(p); continue; }
+      if (p.grad) { if (this.isMontra(p) && now - p.grad < PULSE.MIGRATED_MAX_AGE_S) mg.push(p); continue; }
+      const prog = this.progressBps(p);
+      if (prog !== null && prog >= 5000 && age <= PULSE.STRETCH_MAX_AGE_S) { st.push(p); continue; } // Montra "graduating": ≥50% to the line
       if (age <= PULSE.NEW_MAX_AGE_S) nw.push(p);
-      if (age <= PULSE.STRETCH_MAX_AGE_S) {
-        const v5 = this.windowStats(p, 5).vol;
-        const activeRecently = p.lastT > now - PULSE.STRETCH_MAX_IDLE_S && p.liq >= PULSE.STRETCH_MIN_LIQ;
-        if (activeRecently && p.mc <= PULSE.MAX_MC_LIQ * Math.max(p.liq, 1) && (p.mc >= PULSE.STRETCH_MIN_MC || v5 >= PULSE.STRETCH_MIN_VOL5M)) st.push(p);
-      }
     }
     const N = PULSE.COLUMN_SIZE;
     nw.sort((a, b) => b.cB - a.cB || (b.id < a.id ? -1 : 1));
-    const stIds = new Set(st.map(p => p.id));
-    const nwF = nw.filter(p => !stIds.has(p.id)).slice(0, N); // a pool lives in exactly one column
-    st.sort((a, b) => b.mc - a.mc);
-    mg.sort((a, b) => (b.migAt || 0) - (a.migAt || 0) || b.mc - a.mc);
-    return { new: nwF, stretch: st.slice(0, N), migrated: mg.slice(0, N) };
+    st.sort((a, b) => (this.progressBps(b) || 0) - (this.progressBps(a) || 0) || b.mc - a.mc);
+    mg.sort((a, b) => (b.grad || 0) - (a.grad || 0) || b.mc - a.mc);
+    return { new: nw.slice(0, N), stretch: st.slice(0, N), migrated: mg.slice(0, N) };
   }
 
   findPool(idOrToken: string): Pool | undefined {
@@ -807,7 +862,7 @@ export class Indexer extends EventEmitter {
     await this.scanRegistry(head);
     await this.seedAnchors();
     const from = Math.max(0, head - BACKFILL_BLOCKS);
-    await this.rangeIngest(from, head, [[T.V4_SWAP, T.V4_MODLIQ, T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.V4_INIT, T.ELEOS_LAUNCH, T.MONTRA_LAUNCH]]);
+    await this.rangeIngest(from, head, [[T.V4_SWAP, T.V4_MODLIQ, T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.V4_INIT, T.ELEOS_LAUNCH, T.MONTRA_LAUNCH, T.MONTRA_GRAD]]);
     this.processed = head;
     await this.catchToHead(); // a slow cold backfill falls behind; catch up non-live before going live
     console.log(`[backfill] done; pools active=${[...this.pools.values()].filter(p => p.lastT).length}`);
@@ -834,7 +889,7 @@ export class Indexer extends EventEmitter {
     await fetchers;
     console.log(`[backfill] ${total} logs over ${to - from} blocks in ${Date.now() - t0}ms`);
   }
-  private isRegistry(l: Log) { const t = l.topics[0]; return t === T.V4_INIT || t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL || t === T.MONTRA_LAUNCH || t === T.ELEOS_LAUNCH; }
+  private isRegistry(l: Log) { const t = l.topics[0]; return t === T.V4_INIT || t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL || t === T.MONTRA_LAUNCH || t === T.ELEOS_LAUNCH || t === T.MONTRA_GRAD; }
 
   /** Bounded, non-live catch-up to the current head (no per-log live side effects, chunked memory). */
   async catchToHead(maxLag = 300) {

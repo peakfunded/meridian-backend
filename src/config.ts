@@ -61,6 +61,8 @@ export const T = {
   // Montra launchpad: Launch(token indexed, creator indexed, poolId indexed, ...)
   MONTRA_LAUNCH: '0x4961817ce3ab7655aeb0a1693c07f08a5b793c56901461b33bb3753758244c6f',
   ELEOS_LAUNCH: '0x225333abc1c897dfc3f94fd8f9d89f1f9b5a3674582e226bfaa2e07947dbfa96',
+  // Montra LaunchHook: Graduated(poolId indexed) — emitted once when the pool's price crosses its graduation line
+  MONTRA_GRAD: '0x705489f12470cd2197ab9b570174f034c5c1b2c938d12d63d43d767909fd162c',
 };
 
 // v4 PoolManagers (identical bytecode) — address -> label
@@ -78,6 +80,10 @@ export const V4_HOOKS: Record<string, string> = {
   '0xe0def4221b9840a610d4e7d55812a79a6431a8ec': 'Ascend',
 };
 export const MONTRA_LAUNCHER = '0x38d3ef3a06d18fa3286fb5deafe611be725fcd15';
+export const MONTRA_HOOK = '0x6b1216a40b65c83e9c9e18a562c446697b8cf8ec';
+// Montra graduation line: 28,200 ticks above the opening price (≈16.8×), per montraxyz.com/docs/trading and pool.graduationTicks
+export const MONTRA_GRAD_TICKS = 28200;
+export const MONTRA_API = (env.MONTRA_API || 'https://api.montramarkets.xyz').replace(/\/$/, '');
 // Eleos launcher: Launch(token indexed, creator indexed, poolId indexed, ..., name, symbol, metadataJSON)
 export const ELEOS_LAUNCHER = '0x9c73d179b2911e89a4edc47cfd78765990bc6761';
 
@@ -99,7 +105,7 @@ export const FACTORIES: Record<string, [string, Kind]> = {
 // Live-stream topics (one eth_getLogs per poll, no address filter; filtered in memory)
 export const LIVE_TOPICS = [
   T.V4_INIT, T.V4_SWAP, T.V4_MODLIQ, T.V3_POOL, T.AERO_CL_POOL, T.V3_SWAP,
-  T.V2_PAIR, T.SOLIDLY_PAIR, T.VELO_POOL, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.TRANSFER, T.MONTRA_LAUNCH, T.ELEOS_LAUNCH,
+  T.V2_PAIR, T.SOLIDLY_PAIR, T.VELO_POOL, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.TRANSFER, T.MONTRA_LAUNCH, T.ELEOS_LAUNCH, T.MONTRA_GRAD,
 ];
 
 // Pulse column rules (Elysium launchpads have no bonding curve — documented in README)

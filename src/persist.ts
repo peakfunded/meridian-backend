@@ -134,7 +134,7 @@ export class Persist {
     let batch: any[] = [];
     for (const p of ix.pools.values()) {
       const active = p.ready && (p.lastT > cutoff || p.cT > cutoff);
-      const base: any = { id: p.id, kind: p.kind, dex: p.dex, lp: p.lp, src: p.src, t0: p.t0, t1: p.t1, fee: p.fee, ts: p.ts, hooks: p.hooks, cB: p.cB, cT: p.cT, creator: p.creator, sqrtP: p.sqrtP, pq: 0, pu: 0, mc: 0, liq: 0, lastT: 0, lastB: 0 };
+      const base: any = { id: p.id, kind: p.kind, dex: p.dex, lp: p.lp, src: p.src, t0: p.t0, t1: p.t1, fee: p.fee, ts: p.ts, hooks: p.hooks, cB: p.cB, cT: p.cT, creator: p.creator, sqrtP: p.sqrtP, sqrt0: p.sqrt0, grad: p.grad, mprog: p.mprog, feeQ: p.feeQ, feeAt: p.feeAt, gradPq: p.gradPq, pq: 0, pu: 0, mc: 0, liq: 0, lastT: 0, lastB: 0 };
       if (active) Object.assign(base, {
         ready: true, base: p.base, quote: p.quote, baseIs0: p.baseIs0, excluded: p.excluded, L: p.L, r0: p.r0, r1: p.r1, rr0: p.rr0, rr1: p.rr1, realOk: p.realOk,
         pq: p.pq, pu: p.pu, mc: p.mc, liq: p.liq, lastT: p.lastT, lastB: p.lastB, migAt: p.migAt,

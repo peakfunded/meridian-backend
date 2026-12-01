@@ -1,3 +1,4 @@
+import { MontraSync } from './montra';
 import http from 'http';
 import zlib from 'zlib';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -9,6 +10,7 @@ import { Persist } from './persist';
 import { ipfsCid, fetchIpfs } from './media';
 
 const ix = new Indexer();
+const montra = new MontraSync(ix);
 const persist = new Persist(ix);
 const FLUSH_MS = 200;
 
@@ -137,7 +139,7 @@ const server = http.createServer((req, res) => {
         clients: clients.size, uptimeSec: Math.round((Date.now() - ix.startedAt) / 1000), pollMs: ix.lat.pollMs, polls: ix.lat.polls,
         rpc: { calls: rpcStats.calls, errors: rpcStats.errors, lastLatencyMs: rpcStats.lastLatencyMs, publicRateLimited: rpcStats.publicRateLimited },
         feed: { mode: ix.lat.mode, ws: ix.cws ? { up: ix.cws.up, ...ix.cws.stats, msSinceLastMsg: ix.cws.lastMsg ? Date.now() - ix.cws.lastMsg : null } : null, wsLogs: ix.lat.wsLogs, gapFills: ix.lat.gapFills, gapLogs: ix.lat.gapLogs, recons: ix.lat.recons, reconMissed: ix.lat.reconMissed, transferPolls: ix.lat.transferPolls, makers: ix.makerStats }, holders: ix.holderReport(),
-        cu: cuReport(), persist: persist.status(),
+        cu: cuReport(), persist: persist.status(), montra: montra.stats,
         mem: Math.round(process.memoryUsage().rss / 1e6) + 'MB', heap: Math.round(process.memoryUsage().heapUsed / 1e6) + 'MB',
       });
     }
@@ -167,8 +169,8 @@ const server = http.createServer((req, res) => {
       const p = id && ix.findPool(id);
       if (!p || !p.ready) return json(req, res, 404, { error: 'unknown pool or token', id });
       if (parts[0] === 'token') {
-        const tok = ix.tokens.get(p.base!);
-        return json(req, res, 200, { ...ix.row(p), pool: { id: p.id, kind: p.kind, dex: p.dex, launchpad: p.lp, manager: p.src, hooks: p.hooks, token0: p.t0, token1: p.t1, fee: p.fee, tickSpacing: p.ts }, explorer: `${EXPLORER}/address/${tok?.a}`, holdersTop: ix.topHolders(p, 20) });
+        const tok = ix.tokens.get(p.base!); montra.request(p);
+        return json(req, res, 200, { ...ix.row(p), topAvg: ix.topAvg(p), gradPq: ix.gradPq(p), pool: { id: p.id, kind: p.kind, dex: p.dex, launchpad: p.lp, manager: p.src, hooks: p.hooks, token0: p.t0, token1: p.t1, fee: p.fee, tickSpacing: p.ts }, explorer: `${EXPLORER}/address/${tok?.a}`, holdersTop: ix.topHolders(p, 20) });
       }
       if (parts[0] === 'candles') {
         const tf = url.searchParams.get('tf') || '1m'; if (!TF[tf]) return json(req, res, 400, { error: 'tf must be one of ' + Object.keys(TF).join(',') });
@@ -266,6 +268,7 @@ server.listen(PORT, () => console.log(`[http] listening on :${PORT}`));
   ix.makerWorker(); ix.holderWorker(); ix.refreshSupplies();
   ix.imageWorker(() => [...new Set(Object.values(snapshot).flat().map(r => r.token))]);
   persist.setStartupSpent(rpcPhase.startupSpent);
+  montra.start().catch(e => console.log('[montra] start failed', e?.message || e));
   const prune = () => { try { ix.pruneMem(420); } catch (e: any) { console.log('[mem] prune error', e?.message || e); } };
   setInterval(prune, 30_000);
   prune();
