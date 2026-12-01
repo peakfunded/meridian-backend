@@ -54,6 +54,10 @@ export class Persist {
         this.ingest(JSON.parse(zlib.gunzipSync(b).toString()));
         await new Promise(r => setImmediate(r));
       }
+      // a pool whose token metadata didn't make it into the snapshot is re-prepared lazily instead of crashing
+      let fixed = 0;
+      for (const p of ix.pools.values()) if (p.ready && (!ix.tokens.has(p.t0) || !ix.tokens.has(p.t1))) { (p as any).ready = false; fixed++; }
+      if (fixed) console.log(`[persist] ${fixed} pools missing token metadata -> will re-resolve`);
       ix.processed = meta.processed; this.restoredFrom = meta.processed;
       console.log(`[persist] restored v2 (${meta.parts} parts) ${ix.pools.size} pools, ${ix.tokens.size} tokens at block ${meta.processed}`);
       return true;
@@ -110,8 +114,6 @@ export class Persist {
     const gz = (o: any) => new Promise<Buffer>((res, rej) => zlib.gzip(JSON.stringify(o), { level: 6 }, (e, b) => e ? rej(e) : res(b)));
     const parts: Buffer[] = []; let total = 0;
     const push = async (o: any) => { const b = await gz(o); parts.push(b); total += b.length; await new Promise(r => setImmediate(r)); return total <= budget; };
-    const toks = [...ix.tokens.values()];
-    for (let i = 0; i < toks.length; i += 2000) if (!await push({ tokens: toks.slice(i, i + 2000) })) return null;
     let batch: any[] = [];
     for (const p of ix.pools.values()) {
       const active = p.ready && (p.lastT > cutoff || p.cT > cutoff);
@@ -126,6 +128,8 @@ export class Persist {
       if (batch.length >= 250) { if (!await push({ pools: batch })) return null; batch = []; }
     }
     if (batch.length && !await push({ pools: batch })) return null;
+    const toks = [...ix.tokens.values()]; // after pools: includes every token a saved pool references
+    for (let i = 0; i < toks.length; i += 2000) if (!await push({ tokens: toks.slice(i, i + 2000) })) return null;
     return parts;
   }
 

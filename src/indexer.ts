@@ -240,7 +240,8 @@ export class Indexer extends EventEmitter {
   }
 
   private mark(p: Pool) { // MC & liquidity
-    const bt = this.tokens.get(p.base!)!; const qu = this.quoteUsd.get(p.quote!) || 0;
+    const bt = this.tokens.get(p.base!); const qu = this.quoteUsd.get(p.quote!) || 0;
+    if (!bt || !this.tokens.has(p.t0) || !this.tokens.has(p.t1)) return;
     p.mc = bt.supply * p.pu;
     const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
     let quoteReserve = 0; // human units
