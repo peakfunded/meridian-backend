@@ -25,6 +25,7 @@ export interface Pool {
   creator: string | null; creatorTried?: boolean;
   base?: string; quote?: string; baseIs0?: boolean; ready?: boolean; excluded?: boolean;
   sqrtP?: number; L?: number; r0?: number; r1?: number; // raw state
+  rr0?: number; rr1?: number; realOk?: boolean; // v4 real reserves (raw), tracked from Initialize onwards
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
   mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
   migAt?: number; seenMs?: number; pending?: Log[];
@@ -242,6 +243,12 @@ export class Indexer extends EventEmitter {
     let quoteReserve = 0; // human units
     if (p.kind === 'v2' || p.kind === 'solidly') {
       if (p.r0 !== undefined) quoteReserve = p.baseIs0 ? p.r1! / 10 ** d1 : p.r0 / 10 ** d0;
+    } else if (p.realOk && (p.rr0 || p.rr1)) { // v4 pool tracked since Initialize: real reserves, both sides at market
+      const r0 = (p.rr0 || 0) / 10 ** d0, r1 = (p.rr1 || 0) / 10 ** d1;
+      const baseAmt = p.baseIs0 ? r0 : r1, quoteAmt = p.baseIs0 ? r1 : r0;
+      p.liq = baseAmt * p.pu + quoteAmt * qu;
+      if (!p.migAt && !p.excluded && p.lastT && p.mc <= PULSE.MAX_MC_LIQ * Math.max(p.liq, 1) && (p.liq >= PULSE.MIGRATE_LIQ || (p.mc >= PULSE.MIGRATE_MC && p.liq >= PULSE.MIGRATE_MIN_LIQ))) p.migAt = p.lastT;
+      return;
     } else if (p.L && p.sqrtP) { // active virtual reserves: x = L/sqrtP, y = L*sqrtP
       const r = p.sqrtP / Q96;
       quoteReserve = p.baseIs0 ? (p.L * r) / 10 ** d1 : (p.L / r) / 10 ** d0;
@@ -332,7 +339,7 @@ export class Indexer extends EventEmitter {
       const t = l.topics[0];
       if (t === T.MONTRA_LAUNCH) this.regMontra(l);
       else if (t === T.ELEOS_LAUNCH) this.regEleos(l);
-      else if (t === T.V4_INIT) { if (!this.pools.has(l.topics[1].toLowerCase())) { const p = this.regV4(l); if (p) { p.seenMs = seen; newPools.push(p); } } }
+      else if (t === T.V4_INIT) { if (!this.pools.has(l.topics[1].toLowerCase())) { const p = this.regV4(l); if (p) { p.seenMs = seen; p.realOk = true; p.rr0 = 0; p.rr1 = 0; newPools.push(p); } } }
       else if (t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL) {
         const before = this.pools.size; const p = this.regFactory(l); if (p && this.pools.size > before) { p.seenMs = seen; newPools.push(p); }
       }
@@ -353,7 +360,14 @@ export class Indexer extends EventEmitter {
       const p = this.poolOf(l); if (!p || !p.ready) continue;
       if (t === T.V4_MODLIQ) {
         const dl = Number(s256(word(l.data, 2))); const tl = Number(sN(word(l.data, 0), 24)), tu = Number(sN(word(l.data, 1), 24));
-        if (p.sqrtP) { const tick = Math.log((p.sqrtP / Q96) ** 2) / Math.log(1.0001); if (tick >= tl && tick < tu) p.L = Math.max(0, (p.L || 0) + dl); }
+        if (p.sqrtP) {
+          const sp = p.sqrtP / Q96; const tick = Math.log(sp * sp) / Math.log(1.0001); if (tick >= tl && tick < tu) p.L = Math.max(0, (p.L || 0) + dl);
+          if (p.realOk) { // Uniswap liquidity math: token amounts for dl over [tl,tu) at current price
+            const sa = Math.sqrt(1.0001 ** tl), sb = Math.sqrt(1.0001 ** tu); let a0 = 0, a1 = 0;
+            if (sp <= sa) a0 = dl * (sb - sa) / (sa * sb); else if (sp >= sb) a1 = dl * (sb - sa); else { a0 = dl * (sb - sp) / (sp * sb); a1 = dl * (sp - sa); }
+            p.rr0 = Math.max(0, (p.rr0 || 0) + a0); p.rr1 = Math.max(0, (p.rr1 || 0) + a1);
+          }
+        }
         this.mark(p);
       } else if (t === T.SYNC || t === T.SYNC_SOLIDLY) {
         p.r0 = Number(u(word(l.data, 0))); p.r1 = Number(u(word(l.data, 1)));
@@ -398,6 +412,7 @@ export class Indexer extends EventEmitter {
       if (t === T.V4_SWAP) { a0 = Number(sN(word(l.data, 0), 128)); a1 = Number(sN(word(l.data, 1), 128)); } // v4 BalanceDelta: swapper-perspective
       else { a0 = -Number(s256(word(l.data, 0))); a1 = -Number(s256(word(l.data, 1))); } // v3: pool-perspective -> flip
       const sq = Number(u(word(l.data, 2))), L = Number(u(word(l.data, 3)));
+      if (t === T.V4_SWAP && p.realOk) { p.rr0 = Math.max(0, (p.rr0 || 0) - a0); p.rr1 = Math.max(0, (p.rr1 || 0) - a1); }
       if (a0 === 0 || a1 === 0 || L === 0) { p.sqrtP = sq; p.L = L; this.mark(p); return null; } // empty-range / zero-amount swaps carry no price
       const pq = this.priceFromSqrt({ ...p, baseIs0: p.baseIs0 } as Pool, sq);
       // sanity: post-swap marginal price must be within 50x of execution price (guards range-edge prints)
