@@ -68,7 +68,7 @@ export async function geckoImages(addrs: string[]): Promise<Map<string, string>>
 /** Small LRU byte cache for the /img proxy. */
 export class ImgCache {
   private m = new Map<string, { type: string; body: Buffer; at: number }>(); private bytes = 0;
-  constructor(private max = 40 * 1024 * 1024) {}
+  constructor(private max = 16 * 1024 * 1024) {}
   get(k: string) { const v = this.m.get(k); if (v) { this.m.delete(k); this.m.set(k, v); } return v; }
   set(k: string, v: { type: string; body: Buffer }) {
     if (v.body.length > 2 * 1024 * 1024) return; this.del(k);

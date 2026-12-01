@@ -217,6 +217,13 @@ export class Indexer extends EventEmitter {
     }
   }
 
+  /** Decimals for a token, or null if metadata is missing — never throw. */
+  private tokenDec(a: string | undefined | null): number | null {
+    if (!a) return null;
+    const t = this.tokens.get(a);
+    return t && Number.isFinite(t.dec) ? t.dec : null;
+  }
+
   /** Resolve base/quote orientation once token metadata is known. */
   private prepare(p: Pool): boolean {
     if (p.ready) return true;
@@ -235,7 +242,8 @@ export class Indexer extends EventEmitter {
   }
 
   private priceFromSqrt(p: Pool, sqrtP: number): number {
-    const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
+    const d0 = this.tokenDec(p.t0), d1 = this.tokenDec(p.t1);
+    if (d0 == null || d1 == null) return 0;
     const r = sqrtP / Q96; const p1per0 = r * r * 10 ** (d0 - d1);
     if (!isFinite(p1per0) || p1per0 <= 0) return 0;
     return p.baseIs0 ? p1per0 : 1 / p1per0;
@@ -243,9 +251,9 @@ export class Indexer extends EventEmitter {
 
   private mark(p: Pool) { // MC & liquidity
     const bt = this.tokens.get(p.base!); const qu = this.quoteUsd.get(p.quote!) || 0;
-    if (!bt || !this.tokens.has(p.t0) || !this.tokens.has(p.t1)) return;
+    const d0 = this.tokenDec(p.t0), d1 = this.tokenDec(p.t1);
+    if (!bt || d0 == null || d1 == null) return;
     p.mc = bt.supply * p.pu;
-    const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
     let quoteReserve = 0; // human units
     if (p.kind === 'v2' || p.kind === 'solidly') {
       if (p.r0 !== undefined) quoteReserve = p.baseIs0 ? p.r1! / 10 ** d1 : p.r0 / 10 ** d0;
@@ -408,7 +416,8 @@ export class Indexer extends EventEmitter {
       } else if (t === T.SYNC || t === T.SYNC_SOLIDLY) {
         p.r0 = Number(u(word(l.data, 0))); p.r1 = Number(u(word(l.data, 1)));
         if (p.r0 > 0 && p.r1 > 0) {
-          const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
+          const d0 = this.tokenDec(p.t0), d1 = this.tokenDec(p.t1);
+          if (d0 == null || d1 == null) continue;
           const p1per0 = (p.r1 / 10 ** d1) / (p.r0 / 10 ** d0); p.pq = p.baseIs0 ? p1per0 : 1 / p1per0;
           p.pu = p.pq * (this.quoteUsd.get(p.quote!) || 0); this.mark(p);
         }
@@ -448,7 +457,8 @@ export class Indexer extends EventEmitter {
   }
 
   private onSwap(p: Pool, l: Log, seen: number) {
-    const t = l.topics[0]; const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
+    const t = l.topics[0]; const d0 = this.tokenDec(p.t0), d1 = this.tokenDec(p.t1);
+    if (d0 == null || d1 == null) return null;
     let a0: number, a1: number; // user's perspective: negative = user paid into pool
     if (t === T.V4_SWAP || t === T.V3_SWAP) {
       if (t === T.V4_SWAP) { a0 = Number(sN(word(l.data, 0), 128)); a1 = Number(sN(word(l.data, 1), 128)); } // v4 BalanceDelta: swapper-perspective
@@ -539,7 +549,14 @@ export class Indexer extends EventEmitter {
   private applyPos(pool: Pool, tr: Trade) {
     if (!tr.mk) return;
     if (!pool.pos) pool.pos = new Map();
-    let ps = pool.pos.get(tr.mk); if (!ps) pool.pos.set(tr.mk, ps = { b: 0, s: 0, bu: 0, su: 0, nb: 0, ns: 0, first: tr.t, last: tr.t });
+    let ps = pool.pos.get(tr.mk); if (!ps) {
+      if (pool.pos.size > 2000) { // bound per-pool wallets so 512MiB instances do not grow without cap
+        let oldest: string | undefined; let t = Infinity;
+        for (const [w, v] of pool.pos) if (v.last < t) { t = v.last; oldest = w; }
+        if (oldest) { pool.pos.delete(oldest); pool.makers?.delete(oldest); }
+      }
+      pool.pos.set(tr.mk, ps = { b: 0, s: 0, bu: 0, su: 0, nb: 0, ns: 0, first: tr.t, last: tr.t });
+    }
     if (tr.side === 'buy') { ps.b += tr.ba; ps.bu += tr.usd; ps.nb++; } else { ps.s += tr.ba; ps.su += tr.usd; ps.ns++; }
     ps.last = Math.max(ps.last, tr.t); ps.first = Math.min(ps.first, tr.t);
     let w = this.walletIdx.get(tr.mk);
@@ -685,6 +702,50 @@ export class Indexer extends EventEmitter {
     for (let i = bars.length - 1; i >= 0; i--) { if (bars[i][0] <= cut) { ref = bars[i][4]; break; } }
     if (ref === null) { if (p.cT >= cut) ref = bars[0][1]; else return 0; } // younger than window: change since first trade
     return ref > 0 ? ((p.pu - ref) / ref) * 100 : null;
+  }
+
+
+  /** Drop heavy state on cold pools and unused holder maps; keep RSS well under a 512MiB cap. */
+  pruneMem(rssLimitMb = 420) {
+    const now = nowS();
+    const rssMb = process.memoryUsage().rss / 1e6;
+    const hot = new Set<string>();
+    for (const p of this.pools.values()) {
+      if (p.ready && !p.excluded && p.lastT && now - p.lastT < 6 * 3600) hot.add(p.id);
+      if (p.base && this.holders.has(p.base) && p.lastT && now - p.lastT < 24 * 3600) hot.add('h:' + p.base);
+    }
+    let evicted = 0, holdersDropped = 0, posTrimmed = 0;
+    for (const p of this.pools.values()) {
+      if (!p.ready) continue;
+      if (p.pos && p.pos.size > 2000) {
+        const arr = [...p.pos.entries()].sort((a, b) => a[1].last - b[1].last);
+        for (const [w] of arr.slice(0, p.pos.size - 2000)) { p.pos.delete(w); p.makers?.delete(w); posTrimmed++; }
+      }
+      const cold = !hot.has(p.id) && (!p.lastT || now - p.lastT > 24 * 3600);
+      if (cold && (p.candles || (p.trades && p.trades.length) || (p.pos && p.pos.size))) {
+        if (p.candles) p.candles = new CandleSet();
+        if (p.trades && p.trades.length > 40) p.trades.splice(0, p.trades.length - 40);
+        if (p.mins && p.mins.length > 180) p.mins.splice(0, p.mins.length - 180);
+        if (p.pos && p.pos.size > 200) {
+          const arr = [...p.pos.entries()].sort((a, b) => a[1].last - b[1].last);
+          for (const [w] of arr.slice(0, p.pos.size - 200)) { p.pos.delete(w); p.makers?.delete(w); }
+        }
+        evicted++;
+      }
+    }
+    if (rssMb > rssLimitMb || this.holders.size > 80) {
+      for (const [tok, h] of [...this.holders.entries()]) {
+        if (hot.has('h:' + tok)) continue;
+        this.holderAddrs -= h.bal.size;
+        this.holders.delete(tok);
+        holdersDropped++;
+      }
+    }
+    if (evicted || holdersDropped || posTrimmed || rssMb > 350) {
+      const after = process.memoryUsage();
+      console.log(`[mem] prune evicted=${evicted} holders=${holdersDropped} pos=${posTrimmed} rss=${Math.round(rssMb)}->${Math.round(after.rss / 1e6)}MB heap=${Math.round(after.heapUsed / 1e6)}MB pools=${this.pools.size} holderAddrs=${this.holderAddrs}`);
+    }
+    return { evicted, holdersDropped, posTrimmed, rssMb };
   }
 
   row(p: Pool) {
@@ -943,10 +1004,10 @@ export class Indexer extends EventEmitter {
 
 export function cmpLog(a: Log, b: Log) { return parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16) || parseInt(a.logIndex, 16) - parseInt(b.logIndex, 16); }
 const AHEAD = Number(process.env.RANGE_AHEAD || 10);
-const HOLDER_MAX_LOGS = Number(process.env.HOLDER_MAX_LOGS || 400_000);
+const HOLDER_MAX_LOGS = Number(process.env.HOLDER_MAX_LOGS || 80_000);
 const HOLDER_WORKERS = Number(process.env.HOLDER_WORKERS || 3);
 const HOLDER_STEP = Number(process.env.HOLDER_STEP || 50_000);
-const HOLDER_MAX_ADDRS = Number(process.env.HOLDER_MAX_ADDRS || 400_000);
+const HOLDER_MAX_ADDRS = Number(process.env.HOLDER_MAX_ADDRS || 50_000);
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const rnd = (x: number | null) => (x === null || !isFinite(x) ? null : Math.round(x * 100) / 100);

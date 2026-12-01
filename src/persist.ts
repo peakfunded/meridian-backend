@@ -14,7 +14,8 @@ export class Persist {
   redis: Redis | null = null; lastSave = 0; lastBytes = 0; lastErr = ''; restoredFrom = 0;
   constructor(private ix: Indexer) {
     if (REDIS_URL) {
-      this.redis = new Redis(REDIS_URL, { maxRetriesPerRequest: 2, lazyConnect: false, enableOfflineQueue: true });
+      // Keep request retries modest so a down Redis cannot hang boot; load() also has its own retry loop.
+      this.redis = new Redis(REDIS_URL, { maxRetriesPerRequest: 2, lazyConnect: false, enableOfflineQueue: false, connectTimeout: 4000 });
       this.redis.on('error', e => { this.lastErr = e.message; });
     }
   }
@@ -42,6 +43,19 @@ export class Persist {
     const f = FILE + '.' + name; return FILE && fs.existsSync(f) ? fs.readFileSync(f) : null;
   }
   async load(): Promise<boolean> {
+    // Persist failure is always non-fatal: the caller backfills from chain. Retry a flaky Redis a few times.
+    for (let i = 0; i < 3; i++) {
+      try { return await this.loadOnce(); }
+      catch (e: any) {
+        this.lastErr = e?.message || String(e);
+        console.log(`[persist] load attempt ${i + 1} failed`, this.lastErr);
+        await new Promise(r => setTimeout(r, 400 * (i + 1)));
+      }
+    }
+    return false;
+  }
+
+  private async loadOnce(): Promise<boolean> {
     const ix = this.ix;
     // v2: chunked snapshot (meta + parts) — bounded memory on 512MB instances
     const metaBuf = await this.readPart('meta').catch(() => null);
@@ -71,6 +85,9 @@ export class Persist {
     for (const [k, v] of j.quotes) ix.quoteUsd.set(k, v);
     this.ingest(j);
     ix.processed = j.processed; this.restoredFrom = j.processed;
+    let fixed = 0;
+    for (const p of ix.pools.values()) if (p.ready && (!ix.tokens.has(p.t0) || !ix.tokens.has(p.t1))) { (p as any).ready = false; fixed++; }
+    if (fixed) console.log(`[persist] ${fixed} pools missing token metadata -> will re-resolve`);
     console.log(`[persist] restored ${ix.pools.size} pools, ${ix.tokens.size} tokens at block ${j.processed}`);
     return true;
   }
