@@ -752,15 +752,16 @@ export class Indexer extends EventEmitter {
 
   /** Fetch [from,to] in parallel chunks and process strictly in order (non-live). */
   async rangeIngest(from: number, to: number, topics: any[]) {
-    const t0 = Date.now(); const step = 3000; const ranges: [number, number][] = [];
+    const t0 = Date.now(); const step = Number(process.env.RANGE_STEP || 3000); const ranges: [number, number][] = [];
     for (let s = from; s <= to; s += step) ranges.push([s, Math.min(to, s + step - 1)]);
     const results: (Log[] | undefined)[] = []; let next = 0, done = 0, total = 0; let failed: any = null;
-    const fetcher = async () => { while (next < ranges.length && !failed) { while (next - done > 10) await sleep(20); const i = next++; for (let a = 0; ; a++) { try { results[i] = await getLogsRange({ topics }, ranges[i][0], ranges[i][1]); break; } catch (e) { if (a >= 8) { failed = e; break; } await sleep(500 * (a + 1)); } } } };
-    const fetchers = Promise.all(Array.from({ length: 8 }, fetcher));
+    const fetcher = async () => { while (next < ranges.length && !failed) { while (next - done > AHEAD) await sleep(20); const i = next++; for (let a = 0; ; a++) { try { results[i] = await getLogsRange({ topics }, ranges[i][0], ranges[i][1]); break; } catch (e) { if (a >= 8) { failed = e; break; } await sleep(500 * (a + 1)); } } } };
+    const fetchers = Promise.all(Array.from({ length: AHEAD < 4 ? 2 : 8 }, fetcher));
     for (let i = 0; i < ranges.length; i++) {
       while (!results[i]) { if (failed) throw failed; await sleep(20); }
       const logs = results[i]!.filter(l => this.isRegistry(l) || this.poolOf(l) || ((l.topics[0] === T.V4_SWAP || l.topics[0] === T.V4_MODLIQ) && V4_MANAGERS[l.address.toLowerCase()])).sort(cmpLog); results[i] = [];
       total += logs.length; await this.processLogs(logs, false); done++;
+      if (!this.ready && ranges[i][1] > this.processed) this.processed = ranges[i][1]; // checkpoint: a crash resumes via catchUp
       if (done % 10 === 0) console.log(`[backfill] ${done}/${ranges.length} chunks, ${total} logs`);
     }
     await fetchers;
@@ -935,6 +936,7 @@ export class Indexer extends EventEmitter {
 }
 
 export function cmpLog(a: Log, b: Log) { return parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16) || parseInt(a.logIndex, 16) - parseInt(b.logIndex, 16); }
+const AHEAD = Number(process.env.RANGE_AHEAD || 10);
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const rnd = (x: number | null) => (x === null || !isFinite(x) ? null : Math.round(x * 100) / 100);
