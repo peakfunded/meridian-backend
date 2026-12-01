@@ -84,5 +84,7 @@ export class Persist {
 
 function slimCandles(c: CandleSet) {
   // 1s candles are short-lived; keep the rest
-  const j = c.toJSON(); j.u = { ...j.u, '1s': [] }; j.n = { ...j.n, '1s': [] }; return j;
+  // keep the last 30 min of 1s bars (the catch-up re-ingest rebuilds the gap); older 1s history is rebuilt by backfill
+  const cut = Math.floor(Date.now() / 1000) - 1800; const j = c.toJSON();
+  j.u = { ...j.u, '1s': (j.u['1s'] || []).filter((b: any) => b[0] >= cut) }; j.n = { ...j.n, '1s': (j.n['1s'] || []).filter((b: any) => b[0] >= cut) }; return j;
 }

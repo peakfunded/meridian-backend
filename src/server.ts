@@ -26,6 +26,20 @@ function send(c: Client, msg: string) {
 function pub(ch: string, obj: any) { const s = subIndex.get(ch); if (!s || !s.size) return; const m = JSON.stringify(obj); for (const c of s) send(c, m); }
 
 const barObj = (b: Bar, mult = 1) => ({ time: b[0], open: b[1] * mult, high: b[2] * mult, low: b[3] * mult, close: b[4] * mult, volume: b[5] });
+
+// live 1s stream heartbeat: every second, subscribed candles:*:1s:* channels whose pool had no trade in the
+// previous second get a forward-filled flat bar, so 1s charts advance continuously (a later trade in the same
+// second simply overwrites the bar with the same time).
+setInterval(() => {
+  const t = Math.floor(Date.now() / 1000) - 1;
+  for (const [ch, subs] of subIndex) {
+    if (!subs.size || !ch.endsWith(':1s:usd') && !ch.endsWith(':1s:native')) continue;
+    const [, id, , unit] = ch.split(':'); const p = ix.pools.get(id); if (!p?.ready || !p.candles) continue;
+    const arr = unit === 'usd' ? p.candles.usd['1s'] : p.candles.nat['1s']; const last = arr[arr.length - 1];
+    if (!last || last[0] >= t) continue;
+    const c = last[4]; pub(ch, { t: 'candle', id, tf: '1s', unit, bar: { time: t, open: c, high: c, low: c, close: c, volume: 0 }, filled: true, st: Date.now() });
+  }
+}, 1000).unref();
 const tradeObj = (p: Pool, t: Trade) => ({ id: p.id, logIndex: t.li, time: t.t, block: t.b, tx: t.h, side: t.side, quoteAmt: t.qa, baseAmt: t.ba, usd: t.usd, price: t.p, priceQ: t.pq, maker: t.mk, mc: t.p * (ix.tokens.get(p.base!)?.supply || 0) });
 
 // pulse diff state
@@ -162,7 +176,10 @@ const server = http.createServer((req, res) => {
         const limit = Math.min(5000, Number(url.searchParams.get('limit') || 1000));
         const before = Number(url.searchParams.get('before') || 0) || undefined;
         const mc = url.searchParams.get('mc') === '1' ? (ix.tokens.get(p.base!)?.supply || 1) : 1;
-        const bars = p.candles!.get(tf, unit, limit, before).map(b => barObj(b, mc));
+        // fill=1 (default for 1s): continuous series with forward-filled empty buckets up to now
+        const fill = (url.searchParams.get('fill') ?? (tf === '1s' ? '1' : '0')) === '1';
+        const nowS = Math.floor(Date.now() / 1000);
+        const bars = (fill ? p.candles!.getFilled(tf, unit, limit, before, before ? undefined : nowS) : p.candles!.get(tf, unit, limit, before)).map(b => barObj(b, mc));
         return json(req, res, 200, { id: p.id, tf, unit, mc: mc !== 1, initialPrice: unit === 'usd' ? p.candles!.lastUsd || p.pu : p.candles!.lastNat || p.pq, candles: bars });
       }
       if (parts[0] === 'trades') {
@@ -225,7 +242,8 @@ wss.on('connection', (ws: WebSocket) => {
         send(c, JSON.stringify({ t: 'token:snap', ch, row: p.ready ? ix.row(p) : null, trades: (p.trades || []).slice(-100).reverse().map(t => tradeObj(p, t)) }));
       } else if (ch.startsWith('candles:')) {
         const [, id, tf, unit] = ch.split(':'); const p = ix.pools.get(id)!;
-        send(c, JSON.stringify({ t: 'candles:snap', ch, id, tf, unit, candles: p.ready ? p.candles!.get(tf, unit as any, 1500).map(b => barObj(b)) : [] }));
+        const bars = !p.ready ? [] : tf === '1s' ? p.candles!.getFilled(tf, unit as any, 1800, undefined, Math.floor(Date.now() / 1000)) : p.candles!.get(tf, unit as any, 1500);
+        send(c, JSON.stringify({ t: 'candles:snap', ch, id, tf, unit, filled: tf === '1s', candles: bars.map(b => barObj(b)) }));
       }
     }
   });

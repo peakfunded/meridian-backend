@@ -119,7 +119,7 @@ export const PULSE = {
 };
 
 export const TF: Record<string, { sec: number; keep: number }> = {
-  '1s': { sec: 1, keep: 900 },
+  '1s': { sec: 1, keep: num('CANDLE_1S_KEEP_S', 10800) }, // 3h = the backfill window; sparse (only seconds with trades are stored)
   '15s': { sec: 15, keep: 1440 },
   '1m': { sec: 60, keep: 1440 },
   '5m': { sec: 300, keep: 2016 },

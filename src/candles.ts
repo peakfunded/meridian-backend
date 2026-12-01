@@ -36,6 +36,27 @@ export class CandleSet {
     return arr.slice(Math.max(0, end - limit), end);
   }
 
+  /** Continuous series: empty buckets are forward-filled with flat bars (o=h=l=c=previous close, volume 0).
+   *  `end` = last bucket to emit (e.g. the current second for live 1s charts). */
+  getFilled(tf: string, unit: 'usd' | 'native', limit: number, before?: number, end?: number): (Bar & { f?: 1 })[] {
+    const sec = TF[tf].sec; const arr = (unit === 'usd' ? this.usd : this.nat)[tf] || [];
+    let e = arr.length; if (before) { while (e > 0 && arr[e - 1][0] >= before) e--; }
+    const last = before ? before - sec - ((before - sec) % sec) : (end ?? 0);
+    const out: Bar[] = []; if (!e) return out;
+    // walk back until we have `limit` buckets of wall time (or run out of bars)
+    const lastT = Math.max(arr[e - 1][0], last - (last % sec));
+    const from = lastT - (limit - 1) * sec;
+    let i = e - 1; while (i > 0 && arr[i][0] > from) i--;
+    let prev: Bar | null = null; let t: number;
+    if (arr[i][0] < from) { prev = arr[i]; i++; t = from; } else t = arr[i][0];
+    for (; t <= lastT; t += sec) {
+      if (i < e && arr[i][0] === t) { prev = arr[i]; out.push(arr[i]); i++; }
+      else if (prev) { const c = prev[4]; out.push([t, c, c, c, c, 0, 0]); }
+      while (i < e && arr[i][0] < t + sec && arr[i][0] !== t + sec && arr[i][0] <= t) i++; // skip any misaligned
+    }
+    return out.slice(-limit);
+  }
+
   toJSON() { return { u: this.usd, n: this.nat, lu: this.lastUsd, ln: this.lastNat }; }
   static from(j: any): CandleSet {
     const c = new CandleSet();
