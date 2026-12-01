@@ -4,7 +4,9 @@
   "private": true,
   "description": "Realtime Elysium (chain 99901) indexer + websocket/REST market data server for Meridian",
   "main": "dist/server.js",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
     "build": "tsc -p .",
     "start": "node --max-old-space-size=440 dist/server.js",
@@ -13,7 +15,7 @@
   "license": "UNLICENSED",
   "dependencies": {
     "ioredis": "^5.4.1",
-    "ws": "^8.18.0"
+    "ws": "^8.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.10.0",

@@ -8,7 +8,7 @@ export const RPC_WSS = (env.RPC_WSS || '').trim(); // public WSS returns 401; op
 export const EXPLORER = 'https://elysium.kinetiq.xyz/explorer';
 export const PORT = num('PORT', 8080);
 export const POLL_MS = num('POLL_MS', 120); // chain blocks are ~100ms
-export const BACKFILL_BLOCKS = num('BACKFILL_BLOCKS', 216_000); // ~6h of 100ms blocks
+export const BACKFILL_BLOCKS = num('BACKFILL_BLOCKS', 108_000); // ~3h of 100ms blocks
 export const REDIS_URL = env.REDIS_URL || '';
 
 export const NATIVE = '0x0000000000000000000000000000000000000000';
@@ -44,6 +44,7 @@ export const T = {
   TRANSFER: '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef',
   // Montra launchpad: Launch(token indexed, creator indexed, poolId indexed, ...)
   MONTRA_LAUNCH: '0x4961817ce3ab7655aeb0a1693c07f08a5b793c56901461b33bb3753758244c6f',
+  ELEOS_LAUNCH: '0x225333abc1c897dfc3f94fd8f9d89f1f9b5a3674582e226bfaa2e07947dbfa96',
 };
 
 // v4 PoolManagers (identical bytecode) — address -> label
@@ -61,6 +62,8 @@ export const V4_HOOKS: Record<string, string> = {
   '0xe0def4221b9840a610d4e7d55812a79a6431a8ec': 'Ascend',
 };
 export const MONTRA_LAUNCHER = '0x38d3ef3a06d18fa3286fb5deafe611be725fcd15';
+// Eleos launcher: Launch(token indexed, creator indexed, poolId indexed, ..., name, symbol, metadataJSON)
+export const ELEOS_LAUNCHER = '0x9c73d179b2911e89a4edc47cfd78765990bc6761';
 
 // Factories — address -> [dex label, kind]
 export type Kind = 'v2' | 'solidly' | 'v3' | 'v4';
@@ -80,7 +83,7 @@ export const FACTORIES: Record<string, [string, Kind]> = {
 // Live-stream topics (one eth_getLogs per poll, no address filter; filtered in memory)
 export const LIVE_TOPICS = [
   T.V4_INIT, T.V4_SWAP, T.V4_MODLIQ, T.V3_POOL, T.AERO_CL_POOL, T.V3_SWAP,
-  T.V2_PAIR, T.SOLIDLY_PAIR, T.VELO_POOL, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.TRANSFER, T.MONTRA_LAUNCH,
+  T.V2_PAIR, T.SOLIDLY_PAIR, T.VELO_POOL, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.TRANSFER, T.MONTRA_LAUNCH, T.ELEOS_LAUNCH,
 ];
 
 // Pulse column rules (Elysium launchpads have no bonding curve — documented in README)
@@ -94,6 +97,7 @@ export const PULSE = {
   MIGRATE_MIN_LIQ: num('PULSE_MIGRATE_MIN_LIQ', 5000),
   STRETCH_MAX_IDLE_S: num('PULSE_STRETCH_MAX_IDLE_S', 1800),
   STRETCH_MIN_LIQ: num('PULSE_STRETCH_MIN_LIQ', 1000),
+  MAX_MC_LIQ: num('PULSE_MAX_MC_LIQ', 100), // MC above 100x liquidity is a thin/range-edge print: excluded from Stretch/Migrated
   MIGRATED_MAX_AGE_S: num('PULSE_MIGRATED_MAX_AGE_S', 7 * 86400),
   COLUMN_SIZE: num('PULSE_COLUMN_SIZE', 60),
 };

@@ -1,10 +1,12 @@
 import zlib from 'zlib';
+import fs from 'fs';
 import Redis from 'ioredis';
 import { REDIS_URL } from './config';
 import { Indexer, Pool } from './indexer';
 import { CandleSet } from './candles';
 
 const KEY = 'meridian:snap:v1';
+const FILE = process.env.SNAPSHOT_FILE || '';
 
 /** Periodic gzip-JSON snapshot to Render Key Value (Redis). Restores registry, tokens, candles, trades, stats. */
 export class Persist {
@@ -15,11 +17,13 @@ export class Persist {
       this.redis.on('error', e => { this.lastErr = e.message; });
     }
   }
-  status() { return { enabled: !!this.redis, lastSave: this.lastSave, bytes: this.lastBytes, restoredFromBlock: this.restoredFrom, err: this.lastErr || null }; }
+  status() { return { enabled: !!this.redis || !!FILE, backend: this.redis ? 'redis' : FILE ? 'file' : 'none', lastSave: this.lastSave, bytes: this.lastBytes, restoredFromBlock: this.restoredFrom, err: this.lastErr || null }; }
 
   async load(): Promise<boolean> {
-    if (!this.redis) return false;
-    const buf = await this.redis.getBuffer(KEY); if (!buf) return false;
+    let buf: Buffer | null = null;
+    if (this.redis) buf = await this.redis.getBuffer(KEY);
+    else if (FILE && fs.existsSync(FILE)) buf = fs.readFileSync(FILE);
+    if (!buf) return false;
     const j = JSON.parse(zlib.gunzipSync(buf).toString());
     const ix = this.ix;
     for (const t of j.tokens) ix.tokens.set(t.a, t);
@@ -29,7 +33,7 @@ export class Persist {
       const p: Pool = q;
       if (q.ready) {
         p.candles = CandleSet.from(q.candles); p.makers = new Set(q.makers || []); p.trades = q.trades || []; p.mins = q.mins || [];
-        p.buys = q.buys || 0; p.sells = q.sells || 0;
+        p.buys = q.buys || 0; p.sells = q.sells || 0; p.pos = new Map(q.pos || []);
       }
       delete (p as any).pending;
       ix.pools.set(p.id, p);
@@ -40,7 +44,7 @@ export class Persist {
   }
 
   async save() {
-    if (!this.redis) return;
+    if (!this.redis && !FILE) return;
     const ix = this.ix; const cutoff = Math.floor(Date.now() / 1000) - 7 * 86400;
     const pools: any[] = [];
     for (const p of ix.pools.values()) {
@@ -49,7 +53,7 @@ export class Persist {
       if (active) Object.assign(base, {
         ready: true, base: p.base, quote: p.quote, baseIs0: p.baseIs0, excluded: p.excluded, L: p.L, r0: p.r0, r1: p.r1,
         pq: p.pq, pu: p.pu, mc: p.mc, liq: p.liq, lastT: p.lastT, lastB: p.lastB, migAt: p.migAt,
-        mins: p.mins, trades: (p.trades || []).slice(-200), makers: p.makers ? [...p.makers].slice(-5000) : [], buys: p.buys, sells: p.sells,
+        mins: p.mins, trades: (p.trades || []).slice(-200), makers: p.makers ? [...p.makers].slice(-5000) : [], pos: p.pos ? [...p.pos.entries()].slice(-5000) : [], buys: p.buys, sells: p.sells,
         candles: p.candles ? slimCandles(p.candles) : null,
       });
       pools.push(base);
@@ -58,11 +62,12 @@ export class Persist {
     const body = JSON.stringify({ v: 1, processed: ix.processed, savedAt: Date.now(), quotes: [...ix.quoteUsd], montra: [...ix.montra], tokens, pools });
     const gz = zlib.gzipSync(body, { level: 6 });
     if (gz.length > 22 * 1024 * 1024) { this.lastErr = 'snapshot too large ' + gz.length; return; }
-    await this.redis.set(KEY, gz); this.lastSave = Date.now(); this.lastBytes = gz.length; this.lastErr = '';
+    if (this.redis) await this.redis.set(KEY, gz); else { fs.writeFileSync(FILE + '.tmp', gz); fs.renameSync(FILE + '.tmp', FILE); }
+    this.lastSave = Date.now(); this.lastBytes = gz.length; this.lastErr = '';
   }
 
   start() {
-    if (!this.redis) return;
+    if (!this.redis && !FILE) return;
     const loop = async () => { try { if (this.ix.ready) await this.save(); } catch (e: any) { this.lastErr = e.message; } setTimeout(loop, 120_000); };
     setTimeout(loop, 30_000);
   }

@@ -26,7 +26,7 @@ function send(c: Client, msg: string) {
 function pub(ch: string, obj: any) { const s = subIndex.get(ch); if (!s || !s.size) return; const m = JSON.stringify(obj); for (const c of s) send(c, m); }
 
 const barObj = (b: Bar, mult = 1) => ({ time: b[0], open: b[1] * mult, high: b[2] * mult, low: b[3] * mult, close: b[4] * mult, volume: b[5] });
-const tradeObj = (p: Pool, t: Trade) => ({ id: p.id, time: t.t, block: t.b, tx: t.h, side: t.side, quoteAmt: t.qa, baseAmt: t.ba, usd: t.usd, price: t.p, priceQ: t.pq, maker: t.mk, mc: t.p * (ix.tokens.get(p.base!)?.supply || 0) });
+const tradeObj = (p: Pool, t: Trade) => ({ id: p.id, logIndex: t.li, time: t.t, block: t.b, tx: t.h, side: t.side, quoteAmt: t.qa, baseAmt: t.ba, usd: t.usd, price: t.p, priceQ: t.pq, maker: t.mk, mc: t.p * (ix.tokens.get(p.base!)?.supply || 0) });
 
 // pulse diff state
 type Row = ReturnType<Indexer['row']>;
@@ -88,7 +88,12 @@ ix.on('swap', (p: Pool, tr: Trade, bars: Record<string, { usd: Bar; nat: Bar }>)
     pub(c, { t: 'candle', id: p.id, tf, unit, bar: barObj(b), seen: tr.seen, st });
   }
 });
-ix.on('trade', (p: Pool, tr: Trade) => { pub('token:' + p.id, { t: 'trade', trade: tradeObj(p, tr), seen: tr.seen, st: Date.now() }); });
+ix.on('trade', (p: Pool, tr: Trade) => {
+  const st = Date.now(); const to = tradeObj(p, tr);
+  pub('token:' + p.id, { t: 'trade', trade: to, seen: tr.seen, st });
+  if (tr.mk) pub('wallet:' + tr.mk, { t: 'wallet:trade', wallet: tr.mk, trade: { ...to, token: p.base, sym: ix.tokens.get(p.base!)?.symbol || null, imageUrl: ix.tokens.get(p.base!)?.image || null }, seen: tr.seen, st });
+  if (tr.mk && subIndex.get('traders:' + p.id)?.size) pub('traders:' + p.id, { t: 'traders:upd', id: p.id, trader: ix.posView(p, tr.mk), st });
+});
 let lastBlockPub = 0;
 ix.on('block', (n: number, head: number) => {
   const now = Date.now(); if (now - lastBlockPub < 500) return; lastBlockPub = now;
@@ -136,7 +141,12 @@ const server = http.createServer((req, res) => {
       }).catch(() => { res.writeHead(502, cors); res.end(); });
       return;
     }
-    if (['token', 'candles', 'trades', 'holders'].includes(parts[0])) {
+    if (parts[0] === 'wallet' && id && parts[2] === 'trades') {
+      const w = id.toLowerCase(); const limit = Math.min(100, Number(url.searchParams.get('limit') || 50));
+      const list = (ix.walletIdx.get(w) || []).slice(-limit).reverse();
+      return json(req, res, 200, { wallet: w, trades: list.map(({ pool, tr }) => { const p = ix.pools.get(pool)!; const t = ix.tokens.get(p.base!); return { ...tradeObj(p, tr), token: p.base, sym: t?.symbol || null, imageUrl: t?.image || null }; }) });
+    }
+    if (['token', 'candles', 'trades', 'holders', 'traders'].includes(parts[0])) {
       const p = id && ix.findPool(id);
       if (!p || !p.ready) return json(req, res, 404, { error: 'unknown pool or token', id });
       if (parts[0] === 'token') {
@@ -156,7 +166,15 @@ const server = http.createServer((req, res) => {
         const limit = Math.min(400, Number(url.searchParams.get('limit') || 100));
         return json(req, res, 200, { id: p.id, trades: p.trades!.slice(-limit).reverse().map(t => tradeObj(p, t)) });
       }
-      if (parts[0] === 'holders') return json(req, res, 200, { id: p.id, ...ix.holderInfo(p), top: ix.topHolders(p, 50) });
+      if (parts[0] === 'holders') {
+        const limit = Math.min(1000, Number(url.searchParams.get('limit') || 100)), offset = Number(url.searchParams.get('offset') || 0);
+        const full = ix.holdersFull(p, limit, offset);
+        return json(req, res, 200, { id: p.id, token: p.base, price: p.pu, ...ix.holderInfo(p), state: full.state, total: full.total, holders: full.holders, note: 'bought/sold/PnL cover trades indexed by this server (backfill window + live)' });
+      }
+      if (parts[0] === 'traders') {
+        const sort = (url.searchParams.get('sort') || 'pnl') as any; const limit = Math.min(500, Number(url.searchParams.get('limit') || 100));
+        return json(req, res, 200, { id: p.id, token: p.base, price: p.pu, sort, traders: ix.topTraders(p, sort, limit) });
+      }
     }
     if (parts[0] === 'search') {
       const q = (url.searchParams.get('q') || '').toLowerCase(); if (q.length < 2) return json(req, res, 200, { results: [] });
@@ -168,7 +186,7 @@ const server = http.createServer((req, res) => {
       }
       out.sort((a, b) => b.liq - a.liq); return json(req, res, 200, { results: out.slice(0, 25) });
     }
-    json(req, res, 404, { error: 'not found', routes: ['/health', '/pulse', '/token/:id', '/candles/:id?tf=1s|15s|1m|5m|15m|1h&unit=usd|native&mc=1', '/trades/:id', '/holders/:id', '/search?q=', '/latency', '/img/:token', 'ws: /ws'] });
+    json(req, res, 404, { error: 'not found', routes: ['/health', '/pulse', '/token/:id', '/candles/:id?tf=1s|15s|1m|5m|15m|1h&unit=usd|native&mc=1', '/trades/:id', '/holders/:id?limit=&offset=', '/traders/:id?sort=pnl|volume|buys|sells', '/wallet/:addr/trades', '/search?q=', '/latency', '/img/:token', 'ws: /ws'] });
   } catch (e: any) { json(req, res, 500, { error: e.message }); }
 });
 
@@ -191,11 +209,13 @@ wss.on('connection', (ws: WebSocket) => {
       ch = String(ch).toLowerCase();
       if (m.op === 'unsub') { unsub(c, ch); continue; }
       if (m.op !== 'sub') continue;
-      if (!/^(pulse|blocks|token:0x[0-9a-f]{40,64}|candles:0x[0-9a-f]{40,64}:(1s|15s|1m|5m|15m|1h):(usd|native))$/.test(ch)) { send(c, JSON.stringify({ t: 'error', ch, error: 'bad channel' })); continue; }
+      if (!/^(pulse|blocks|wallet:0x[0-9a-f]{40}|traders:0x[0-9a-f]{40,64}|token:0x[0-9a-f]{40,64}|candles:0x[0-9a-f]{40,64}:(1s|15s|1m|5m|15m|1h):(usd|native))$/.test(ch)) { send(c, JSON.stringify({ t: 'error', ch, error: 'bad channel' })); continue; }
       // resolve token addresses to their main pool
-      const pm = ch.match(/^(token|candles):(0x[0-9a-f]+)(.*)$/);
+      const pm = ch.match(/^(token|candles|traders):(0x[0-9a-f]+)(.*)$/);
       if (pm) { const p = ix.findPool(pm[2]); if (!p) { send(c, JSON.stringify({ t: 'error', ch, error: 'unknown pool' })); continue; } ch = `${pm[1]}:${p.id}${pm[3]}`; }
       if (!sub(c, ch)) continue;
+      if (ch.startsWith('wallet:')) { const w = ch.slice(7); send(c, JSON.stringify({ t: 'wallet:snap', wallet: w, trades: (ix.walletIdx.get(w) || []).slice(-50).reverse().map(({ pool, tr }) => { const p = ix.pools.get(pool)!; return { ...tradeObj(p, tr), token: p.base, sym: ix.tokens.get(p.base!)?.symbol || null }; }) })); continue; }
+      if (ch.startsWith('traders:')) { const p = ix.pools.get(ch.slice(8))!; send(c, JSON.stringify({ t: 'traders:snap', id: p.id, traders: p.ready ? ix.topTraders(p, 'pnl', 100) : [] })); continue; }
       if (ch === 'pulse') send(c, JSON.stringify({ t: 'pulse:snap', ready: ix.ready, block: ix.processed, hype: ix.hypeUsd(), ...snapshot, st: Date.now() }));
       else if (ch.startsWith('token:')) {
         const p = ix.pools.get(ch.slice(6))!;

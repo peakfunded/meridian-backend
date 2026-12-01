@@ -55,7 +55,7 @@ export async function rpcBatch(calls: [string, unknown[]][], timeoutMs = 10000, 
   if (!calls.length) return [];
   const out: any[] = new Array(calls.length).fill(null);
   let todo = calls.map((_, i) => i);
-  for (let round = 0; round < 4 && todo.length; round++) {
+  for (let round = 0; round < 6 && todo.length; round++) {
     const chunks: number[][] = []; for (let i = 0; i < todo.length; i += size) chunks.push(todo.slice(i, i + size));
     const retry: number[] = []; let ci = 0;
     await Promise.all(Array.from({ length: Math.min(conc, chunks.length) }, async () => {
@@ -68,7 +68,7 @@ export async function rpcBatch(calls: [string, unknown[]][], timeoutMs = 10000, 
         } catch { retry.push(...ch); }
       }
     }));
-    todo = retry; if (todo.length) await new Promise(r => setTimeout(r, 150 * (round + 1)));
+    todo = retry; if (todo.length) await new Promise(r => setTimeout(r, 60 * (round + 1) + Math.random() * 60));
   }
   return out;
 }

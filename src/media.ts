@@ -78,3 +78,7 @@ export class ImgCache {
   private del(k: string) { const v = this.m.get(k); if (v) { this.bytes -= v.body.length; this.m.delete(k); } }
   get size() { return this.m.size; }
 }
+
+export async function montraImage(token: string): Promise<string | null> {
+  try { const r = await fetchT('https://api.montramarkets.xyz/api/tokens/' + token, 4000); if (!r.ok) return null; const j: any = await r.json(); return j?.imageUrl || j?.token?.imageUrl || null; } catch { return null; }
+}

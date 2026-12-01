@@ -1,11 +1,11 @@
 import { EventEmitter } from 'events';
 import {
   T, V4_MANAGERS, V4_HOOKS, FACTORIES, Kind, LIVE_TOPICS, NATIVE, QUOTES, STABLES, HYPE_LIKE, MONTRA_LAUNCHER,
-  BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE,
+  BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE, ELEOS_LAUNCHER,
 } from './config';
 import { rpc, rpcBatch, getLogsRange, Log, word, u, sN, s256, addr, decodeString, SEL, balanceOfData, hex } from './rpc';
 import { CandleSet, Bar } from './candles';
-import { publicImageUrl, imageFromTokenUri, dexscreenerImages, geckoImages, fetchIpfs, ipfsCid, ImgCache } from './media';
+import { publicImageUrl, imageFromTokenUri, dexscreenerImages, geckoImages, fetchIpfs, ipfsCid, ImgCache, montraImage } from './media';
 
 const Q96 = 2 ** 96;
 const PUBLIC_BASE = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
@@ -15,6 +15,7 @@ const nowS = () => Math.floor(Date.now() / 1000);
 export interface Token { a: string; name: string | null; symbol: string | null; dec: number; supply: number; ok: boolean; supAt?: number; tries?: number;
   image: string | null; imageUri: string | null; tokenUri: string | null; creator: string | null; imgSrc?: string; imgTried?: number; socials?: any; }
 export interface Trade { t: number; b: number; li: number; h: string; side: 'buy' | 'sell'; qa: number; ba: number; usd: number; p: number; pq: number; mk: string | null; seen: number; }
+export interface Pos { b: number; s: number; bu: number; su: number; nb: number; ns: number; first: number; last: number; }
 interface Minute { m: number; vol: number; b: number; s: number; bv: number; sv: number; }
 
 export interface Pool {
@@ -25,7 +26,7 @@ export interface Pool {
   base?: string; quote?: string; baseIs0?: boolean; ready?: boolean; excluded?: boolean;
   sqrtP?: number; L?: number; r0?: number; r1?: number; // raw state
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
-  mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; buys?: number; sells?: number;
+  mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
   migAt?: number; seenMs?: number; pending?: Log[];
 }
 
@@ -77,6 +78,24 @@ export class Indexer extends EventEmitter {
     const p: Pool = { id, kind: kind === 'solidly' ? 'solidly' : kind, dex, lp: null, src: f, t0, t1, fee, ts, hooks: null,
       cB: parseInt(l.blockNumber, 16), cT: parseInt(l.blockTimestamp || '0', 16), creator: null, pq: 0, pu: 0, mc: 0, liq: 0, lastT: 0, lastB: 0 };
     this.pools.set(id, p); return p;
+  }
+  launchMeta = new Map<string, { image?: string | null; creator?: string; socials?: any; desc?: string }>();
+  private regEleos(l: Log) {
+    if (l.address.toLowerCase() !== ELEOS_LAUNCHER || l.topics.length < 4) return;
+    const token = addr(l.topics[1]), creator = addr(l.topics[2]), pid = l.topics[3].toLowerCase();
+    let meta: any = null;
+    try { const txt = Buffer.from(l.data.slice(2), 'hex').toString('utf8'); const i = txt.indexOf('{"'), j = txt.lastIndexOf('}'); if (i >= 0 && j > i) meta = JSON.parse(txt.slice(i, j + 1)); } catch {}
+    const img = meta?.image || meta?.image_url || null;
+    const socials = meta ? { websites: meta.website ? [{ url: meta.website }] : [], socials: [meta.twitter && { type: 'twitter', url: meta.twitter }, meta.telegram && { type: 'telegram', url: meta.telegram }].filter(Boolean) } : null;
+    this.launchMeta.set(token, { image: img, creator, socials, desc: meta?.description });
+    const t = this.tokens.get(token); if (t) this.applyLaunchMeta(t);
+    const p = this.pools.get(pid); if (p) { p.creator = creator; p.lp = p.lp || 'Eleos'; }
+  }
+  private applyLaunchMeta(t: Token) {
+    const m = this.launchMeta.get(t.a); if (!m) return;
+    if (m.image && !t.image) { t.imageUri = m.image; t.image = publicImageUrl(m.image); t.imgSrc = 'onchain:launch'; this.warmImage(t); }
+    if (m.creator && !t.creator) t.creator = m.creator;
+    if (m.socials && !t.socials) t.socials = m.socials;
   }
   private regMontra(l: Log) {
     if (l.address.toLowerCase() !== MONTRA_LAUNCHER) return;
@@ -133,7 +152,7 @@ export class Indexer extends EventEmitter {
         const calls: [string, unknown[]][] = [];
         for (const a of rest) for (const s of sels) calls.push(['eth_call', [{ to: a, data: s }, 'latest']]);
         let res: any[] = [];
-        try { res = await rpcBatch(calls, 8000, 7, 16); } catch { res = []; }
+        try { res = await rpcBatch(calls, 8000, 4, 16); } catch { res = []; }
         rest.forEach((a, k) => {
           const [n, s, d, ts, logo, turi, cr] = res.slice(k * 7, k * 7 + 7);
           const prev = this.tokens.get(a);
@@ -149,6 +168,7 @@ export class Indexer extends EventEmitter {
             creator: cr && cr.length >= 66 && /^0x0{24}/.test(cr) && !/^0x0+$/.test(cr) ? addr(cr) : prev?.creator || null,
           };
           this.tokens.set(a, tok);
+          this.applyLaunchMeta(tok);
           if (tok.image) this.warmImage(tok);
         });
       })();
@@ -180,6 +200,8 @@ export class Indexer extends EventEmitter {
         const need = visible().filter(a => { const t = this.tokens.get(a); return t && !t.image && Date.now() - (tried.get(a) || 0) > 120_000; }).slice(0, 60);
         if (!need.length) continue; for (const a of need) tried.set(a, Date.now());
         for (const a of need) await this.resolveImage(a, 3000);
+        const leftM = need.filter(a => !this.tokens.get(a)!.image);
+        for (const a of leftM.slice(0, 20)) { const img = await montraImage(a); const t = this.tokens.get(a)!; if (img && !t.image) { t.image = img; t.imgSrc = 'montra-api'; } }
         const left = need.filter(a => !this.tokens.get(a)!.image);
         const ds = await dexscreenerImages(left);
         for (const [a, v] of ds) { const t = this.tokens.get(a); if (t) { t.socials = v.socials; if (v.image && !t.image) { t.image = v.image; t.imgSrc = 'dexscreener'; } } }
@@ -200,7 +222,7 @@ export class Indexer extends EventEmitter {
     else if (qa < 0) baseIs0 = true; else if (qb < 0) baseIs0 = false; else baseIs0 = qa > qb;
     p.baseIs0 = baseIs0; p.base = baseIs0 ? p.t0 : p.t1; p.quote = baseIs0 ? p.t1 : p.t0;
     p.excluded = (qa >= 0 && qb >= 0) || (qa < 0 && qb < 0); // quote/quote anchors & exotic pairs are not shown in Pulse
-    p.mins = []; p.candles = new CandleSet(); p.trades = []; p.makers = new Set(); p.buys = 0; p.sells = 0;
+    p.mins = []; p.candles = new CandleSet(); p.trades = []; p.makers = new Set(); p.pos = new Map(); p.buys = 0; p.sells = 0;
     p.ready = true;
     if (p.sqrtP && p.cT > nowS() - BACKFILL_BLOCKS / 10) { const pq = this.priceFromSqrt(p, p.sqrtP); if (pq > 0) { p.pq = pq; p.pu = pq * (this.quoteUsd.get(p.quote) || 0); this.mark(p); p.candles.seed(p.pu, p.pq); } }
     return true;
@@ -225,7 +247,7 @@ export class Indexer extends EventEmitter {
       quoteReserve = p.baseIs0 ? (p.L * r) / 10 ** d1 : (p.L / r) / 10 ** d0;
     }
     p.liq = 2 * quoteReserve * qu;
-    if (!p.migAt && !p.excluded && p.lastT && (p.liq >= PULSE.MIGRATE_LIQ || (p.mc >= PULSE.MIGRATE_MC && p.liq >= PULSE.MIGRATE_MIN_LIQ))) p.migAt = p.lastT;
+    if (!p.migAt && !p.excluded && p.lastT && p.mc <= PULSE.MAX_MC_LIQ * Math.max(p.liq, 1) && (p.liq >= PULSE.MIGRATE_LIQ || (p.mc >= PULSE.MIGRATE_MC && p.liq >= PULSE.MIGRATE_MIN_LIQ))) p.migAt = p.lastT;
   }
 
   // ---------------- anchor (quote USD) prices ----------------
@@ -309,6 +331,7 @@ export class Indexer extends EventEmitter {
     for (const l of logs) {
       const t = l.topics[0];
       if (t === T.MONTRA_LAUNCH) this.regMontra(l);
+      else if (t === T.ELEOS_LAUNCH) this.regEleos(l);
       else if (t === T.V4_INIT) { if (!this.pools.has(l.topics[1].toLowerCase())) { const p = this.regV4(l); if (p) { p.seenMs = seen; newPools.push(p); } } }
       else if (t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL) {
         const before = this.pools.size; const p = this.regFactory(l); if (p && this.pools.size > before) { p.seenMs = seen; newPools.push(p); }
@@ -351,7 +374,7 @@ export class Indexer extends EventEmitter {
       }
       for (const s of swapsOut) { this.emit('swap', s.p, s.tr, s.bars); }
       // resolve makers (tx.from) for the trade tape & unique-trader counts
-      if (swapsOut.length) this.resolveMakers(swapsOut.map(s => ({ pool: s.p, tr: s.tr })), true).catch(() => {});
+      const mk = swapsOut.filter(s => !s.p.excluded); if (mk.length) this.resolveMakers(mk.map(s => ({ pool: s.p, tr: s.tr })), true).catch(() => {});
       for (const p of newPools) if (p.ready && !p.excluded) { this.resolveCreator(p).catch(() => {}); this.queueHolders(p.base!, true, p.cB); }
     } else {
       for (const s of swapsOut) if (!s.p.excluded && s.p.cT > nowS() - 86400) this.makerQueue.push({ pool: s.p, tr: s.tr });
@@ -412,9 +435,55 @@ export class Indexer extends EventEmitter {
     const from = new Map<string, string>(); hashes.forEach((h, i) => { if (res[i]?.from) from.set(h, res[i].from.toLowerCase()); });
     for (const { pool, tr } of items) {
       const f = from.get(tr.h); if (!f) continue; tr.mk = f; pool.makers!.add(f);
+      this.applyPos(pool, tr);
       if (live) this.emit('trade', pool, tr);
     }
   }
+  // ---------------- per-wallet positions & wallet feed ----------------
+  walletIdx = new Map<string, { pool: string; tr: Trade }[]>();
+  private applyPos(pool: Pool, tr: Trade) {
+    if (!tr.mk) return;
+    if (!pool.pos) pool.pos = new Map();
+    let ps = pool.pos.get(tr.mk); if (!ps) pool.pos.set(tr.mk, ps = { b: 0, s: 0, bu: 0, su: 0, nb: 0, ns: 0, first: tr.t, last: tr.t });
+    if (tr.side === 'buy') { ps.b += tr.ba; ps.bu += tr.usd; ps.nb++; } else { ps.s += tr.ba; ps.su += tr.usd; ps.ns++; }
+    ps.last = Math.max(ps.last, tr.t); ps.first = Math.min(ps.first, tr.t);
+    let w = this.walletIdx.get(tr.mk);
+    if (w) this.walletIdx.delete(tr.mk); else w = [];
+    w.push({ pool: pool.id, tr }); if (w.length > 120) w.splice(0, w.length - 100);
+    w.sort((a, b) => a.tr.b - b.tr.b || a.tr.li - b.tr.li);
+    this.walletIdx.set(tr.mk, w); // re-insert = most recent in LRU order
+    if (this.walletIdx.size > 60000) { const k = this.walletIdx.keys().next().value as string; this.walletIdx.delete(k); }
+  }
+  /** Position/PnL view of a wallet in a pool. Bought/sold are within the indexed window. */
+  posView(p: Pool, wallet: string, balanceOverride?: number) {
+    const ps = p.pos?.get(wallet); const tok = this.tokens.get(p.base!);
+    const h = this.holders.get(p.base!);
+    const bal = balanceOverride ?? (h?.state === 'ready' && tok ? Number(h.bal.get(wallet) || 0n) / 10 ** tok.dec : ps ? Math.max(0, ps.b - ps.s) : 0);
+    const avg = ps && ps.b > 0 ? ps.bu / ps.b : null; // USD per token
+    const realized = ps && avg !== null ? ps.su - avg * Math.min(ps.s, ps.b) : ps ? ps.su : 0;
+    const costLeft = avg !== null ? avg * bal : 0;
+    const value = bal * p.pu;
+    const unrealized = avg !== null ? value - costLeft : null;
+    return {
+      wallet, balance: bal, pct: tok && tok.supply ? (bal / tok.supply) * 100 : null, valueUsd: value,
+      bought: ps?.b || 0, sold: ps?.s || 0, buyUsd: ps?.bu || 0, sellUsd: ps?.su || 0, buys: ps?.nb || 0, sells: ps?.ns || 0,
+      avgEntry: avg, avgEntryMc: avg !== null && tok ? avg * tok.supply : null, realizedPnl: realized, unrealizedPnl: unrealized,
+      pnl: realized + (unrealized || 0), firstTrade: ps?.first || null, lastTrade: ps?.last || null,
+      tag: wallet === p.creator ? 'dev' : (V4_MANAGERS[wallet] || wallet === p.id) ? 'pool' : DEAD.has(wallet) ? 'burn' : null,
+    };
+  }
+  holdersFull(p: Pool, limit = 100, offset = 0) {
+    const h = this.holders.get(p.base!); const tok = this.tokens.get(p.base!);
+    if (!h || h.state !== 'ready' || !tok) return { state: h?.state || 'not-tracked', total: null, holders: [] as any[] };
+    const arr = [...h.bal.entries()].sort((a, b) => (a[1] < b[1] ? 1 : -1));
+    return { state: 'ready', total: arr.length, holders: arr.slice(offset, offset + limit).map(([a, b]) => this.posView(p, a, Number(b) / 10 ** tok.dec)) };
+  }
+  topTraders(p: Pool, sort: 'pnl' | 'volume' | 'buys' | 'sells' = 'pnl', limit = 100) {
+    const out = [...(p.pos?.keys() || [])].map(w => this.posView(p, w));
+    const key = (x: any) => sort === 'volume' ? x.buyUsd + x.sellUsd : sort === 'buys' ? x.buyUsd : sort === 'sells' ? x.sellUsd : x.pnl;
+    return out.sort((a, b) => key(b) - key(a)).slice(0, limit);
+  }
+
   async makerWorker() {
     for (;;) {
       if (!this.makerQueue.length) { await sleep(500); continue; }
@@ -554,7 +623,7 @@ export class Indexer extends EventEmitter {
       if (age <= PULSE.STRETCH_MAX_AGE_S) {
         const v5 = this.windowStats(p, 5).vol;
         const activeRecently = p.lastT > now - PULSE.STRETCH_MAX_IDLE_S && p.liq >= PULSE.STRETCH_MIN_LIQ;
-        if (activeRecently && (p.mc >= PULSE.STRETCH_MIN_MC || v5 >= PULSE.STRETCH_MIN_VOL5M)) st.push(p);
+        if (activeRecently && p.mc <= PULSE.MAX_MC_LIQ * Math.max(p.liq, 1) && (p.mc >= PULSE.STRETCH_MIN_MC || v5 >= PULSE.STRETCH_MIN_VOL5M)) st.push(p);
       }
     }
     const N = PULSE.COLUMN_SIZE;
@@ -579,7 +648,7 @@ export class Indexer extends EventEmitter {
     await this.scanRegistry(head);
     await this.seedAnchors();
     const from = Math.max(0, head - BACKFILL_BLOCKS);
-    await this.rangeIngest(from, head, [[T.V4_SWAP, T.V4_MODLIQ, T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY]]);
+    await this.rangeIngest(from, head, [[T.V4_SWAP, T.V4_MODLIQ, T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.V4_INIT, T.ELEOS_LAUNCH, T.MONTRA_LAUNCH]]);
     this.processed = head;
     console.log(`[backfill] done; pools active=${[...this.pools.values()].filter(p => p.lastT).length}`);
     // holders for everything that can appear in pulse
@@ -604,7 +673,7 @@ export class Indexer extends EventEmitter {
     await fetchers;
     console.log(`[backfill] ${total} logs over ${to - from} blocks in ${Date.now() - t0}ms`);
   }
-  private isRegistry(l: Log) { const t = l.topics[0]; return t === T.V4_INIT || t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL || t === T.MONTRA_LAUNCH; }
+  private isRegistry(l: Log) { const t = l.topics[0]; return t === T.V4_INIT || t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL || t === T.MONTRA_LAUNCH || t === T.ELEOS_LAUNCH; }
 
   /** After restoring a snapshot: ingest the gap (registry + swaps) then go live. */
   async catchUp() {
