@@ -755,7 +755,7 @@ export class Indexer extends EventEmitter {
     const t0 = Date.now(); const step = 3000; const ranges: [number, number][] = [];
     for (let s = from; s <= to; s += step) ranges.push([s, Math.min(to, s + step - 1)]);
     const results: (Log[] | undefined)[] = []; let next = 0, done = 0, total = 0; let failed: any = null;
-    const fetcher = async () => { while (next < ranges.length && !failed) { while (next - done > 10) await sleep(20); const i = next++; try { results[i] = await getLogsRange({ topics }, ranges[i][0], ranges[i][1]); } catch (e) { failed = e; } } };
+    const fetcher = async () => { while (next < ranges.length && !failed) { while (next - done > 10) await sleep(20); const i = next++; for (let a = 0; ; a++) { try { results[i] = await getLogsRange({ topics }, ranges[i][0], ranges[i][1]); break; } catch (e) { if (a >= 8) { failed = e; break; } await sleep(500 * (a + 1)); } } } };
     const fetchers = Promise.all(Array.from({ length: 8 }, fetcher));
     for (let i = 0; i < ranges.length; i++) {
       while (!results[i]) { if (failed) throw failed; await sleep(20); }

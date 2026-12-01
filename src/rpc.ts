@@ -32,13 +32,15 @@ const KEYED_BURST = KEYED_CU_PER_S * 600;
 type Ep = { url: string; keyed: boolean; fails: number; until: number; lat: number };
 const pubEps: Ep[] = RPC_HTTP.map(url => ({ url, keyed: false, fails: 0, until: 0, lat: 0 }));
 const keyEp: Ep | null = RPC_HTTP_KEYED ? { url: RPC_HTTP_KEYED, keyed: true, fails: 0, until: 0, lat: 0 } : null;
-const bucket = { pub: PUBLIC_RPS, pubAt: Date.now(), cu: KEYED_BURST, cuAt: Date.now() };
+const KEYED_RPS = Number(process.env.KEYED_RPS || 120); // Conduit free key: 250 req/s; stay well under it
+const bucket = { pub: PUBLIC_RPS, pubAt: Date.now(), cu: KEYED_BURST, cuAt: Date.now(), kr: KEYED_RPS, krAt: Date.now() };
 /** cold start (backfill of ~3h + metadata for thousands of tokens) may spend a one-off keyed allowance
  *  in parallel with the public lane so the indexer is ready in ~2 min instead of ~15. */
 export const rpcPhase = { startup: true, startupCu: Number(process.env.STARTUP_KEYED_CU || 3_000_000), startupSpent: 0 };
 function refill() {
   const now = Date.now();
   bucket.pub = Math.min(PUBLIC_RPS, bucket.pub + (now - bucket.pubAt) / 1000 * PUBLIC_RPS); bucket.pubAt = now;
+  bucket.kr = Math.min(KEYED_RPS, bucket.kr + (now - bucket.krAt) / 1000 * KEYED_RPS); bucket.krAt = now;
   bucket.cu = Math.min(KEYED_BURST, bucket.cu + (now - bucket.cuAt) / 1000 * KEYED_CU_PER_S); bucket.cuAt = now;
 }
 export const rpcStats = {
@@ -67,8 +69,8 @@ async function lane(n: number, cu: number, preferKeyed: boolean, maxWaitMs: numb
     refill(); const now = Date.now();
     const pub = pubEps.filter(e => e.until <= now);
     const st = rpcPhase.startup && rpcPhase.startupCu - rpcPhase.startupSpent >= cu;
-    const keyOk = keyEp && keyEp.until <= now && (st || (pr !== 'bg' && bucket.cu >= cu));
-    const take = () => { if (st) rpcPhase.startupSpent += cu; else bucket.cu -= cu; return keyEp!; };
+    const keyOk = keyEp && keyEp.until <= now && bucket.kr >= n && (st || (pr !== 'bg' && bucket.cu >= cu));
+    const take = () => { bucket.kr -= n; if (st) rpcPhase.startupSpent += cu; else bucket.cu -= cu; return keyEp!; };
     if (preferKeyed && keyOk) return take();
     if (pub.length && bucket.pub - Math.min(n, PUBLIC_RPS) >= RESERVE[pr]) { bucket.pub -= n; return pub[(rr++) % pub.length]; }
     const waited = Date.now() - t0;
@@ -93,7 +95,7 @@ async function post(body: unknown, timeoutMs: number, o: RpcOpts = {}): Promise<
       if (ep.keyed) { rpcStats.keyedCalls++; rpcStats.keyedItems += n; rpcStats.keyedCu += cu; for (const m of ms) rpcStats.byMethodKeyed[m] = (rpcStats.byMethodKeyed[m] || 0) + 1; }
       else { rpcStats.publicCalls++; rpcStats.publicItems += n; }
       const r = await fetch(ep.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal });
-      if (r.status === 429 || r.status >= 500) { if (!ep.keyed && r.status === 429) { rpcStats.publicRateLimited++; bucket.pub = Math.min(bucket.pub, 0); } throw new Error('http ' + r.status + (ep.keyed ? ' (keyed)' : ' (public)')); }
+      if (r.status === 429 || r.status >= 500) { if (ep.keyed && r.status === 429) { ep.until = Date.now() + 1000; bucket.kr = 0; } if (!ep.keyed && r.status === 429) { rpcStats.publicRateLimited++; bucket.pub = Math.min(bucket.pub, 0); } throw new Error('http ' + r.status + (ep.keyed ? ' (keyed)' : ' (public)')); }
       if (r.status === 401 || r.status === 403) { ep.until = Date.now() + 60000; throw new Error('http ' + r.status + (ep.keyed ? ' (keyed: key rejected or CU limit reached)' : '')); }
       const j = await r.json();
       if (!Array.isArray(j) && j?.error?.code === -32017) { if (!ep.keyed) rpcStats.publicRateLimited++; throw new Error('rate limited'); }

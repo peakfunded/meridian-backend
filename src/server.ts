@@ -266,5 +266,5 @@ server.listen(PORT, () => console.log(`[http] listening on :${PORT}`));
   ix.makerWorker(); ix.holderWorker(); ix.refreshSupplies();
   ix.imageWorker(() => [...new Set(Object.values(snapshot).flat().map(r => r.token))]);
   persist.setStartupSpent(rpcPhase.startupSpent);
-})().catch(e => { console.error('fatal', e); process.exit(1); });
+})().catch(e => { console.error('fatal', e?.message || e); setTimeout(() => process.exit(1), 5000); });
 process.on('unhandledRejection', e => console.log('[unhandled]', (e as any)?.message || e));
