@@ -1,0 +1,21 @@
+services:
+  - type: web
+    name: meridian-indexer
+    runtime: node
+    region: virginia        # RPC is behind Cloudflare IAD
+    plan: starter           # free spins down after 15 min idle (kills the indexer); starter = always-on 512MB
+    buildCommand: npm ci && npm run build
+    startCommand: npm start
+    healthCheckPath: /health
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      - key: POLL_MS
+        value: "100"
+      - key: REDIS_URL
+        fromService: { type: keyvalue, name: meridian-cache, property: connectionString }
+  - type: keyvalue
+    name: meridian-cache
+    plan: free
+    region: virginia
+    ipAllowList: []
