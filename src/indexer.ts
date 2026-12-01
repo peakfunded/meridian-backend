@@ -621,27 +621,26 @@ export class Indexer extends EventEmitter {
         const h = this.holders.get(tok); if (!h || h.state !== 'queued') continue;
         h.state = 'loading';
         try {
-          const to = this.processed; let from = 0;
-          // narrow start: earliest pool for this token is a lower bound for "interesting" history; token mint may precede pool
-          from = h.hint ? Math.max(0, h.hint - 200_000) : 0;
-          const logs: Log[] = []; const step = 2_000_000;
-          for (let s = from; s <= to; s += step) {
-            logs.push(...await getLogsRange({ address: tok, topics: [T.TRANSFER] }, s, Math.min(to, s + step - 1)));
-            if (logs.length > 400_000) throw new Error('too many transfers');
-          }
-          logs.sort(cmpLog);
-          // verify we caught the mint; if not, scan from genesis
-          if (from > 0 && !logs.some(l => addr(l.topics[1] || '0x0') === NATIVE)) {
-            for (let s = 0; s < from; s += step) logs.unshift(...await getLogsRange({ address: tok, topics: [T.TRANSFER] }, s, Math.min(from - 1, s + step - 1)));
-            logs.sort(cmpLog);
-          }
-          for (const l of logs) this.applyTransfer(h, l);
+          const to = this.processed;
+          // stream ranges in order and apply as we go (never hold a token's whole Transfer history in memory)
+          const scan = async (from: number) => {
+            h.bal.clear(); let n = 0, mint = false; const step = 500_000;
+            for (let s = from; s <= to; s += step) {
+              const logs = await getLogsRange({ address: tok, topics: [T.TRANSFER] }, s, Math.min(to, s + step - 1));
+              logs.sort(cmpLog); n += logs.length;
+              for (const l of logs) { if (!mint && addr(l.topics[1] || '0x0') === NATIVE) mint = true; this.applyTransfer(h, l); }
+              if (n > HOLDER_MAX_LOGS) throw new Error('too many transfers (' + n + ')');
+            }
+            return mint;
+          };
+          const from = h.hint ? Math.max(0, h.hint - 200_000) : 0;
+          if (!(await scan(from)) && from > 0) await scan(0); // mint precedes our window: redo from genesis
           for (const l of h.buf) if (parseInt(l.blockNumber, 16) > to) this.applyTransfer(h, l);
           h.buf = []; h.state = 'ready';
         } catch (e: any) { h.state = 'failed'; h.buf = []; h.bal.clear(); console.log('[holders] failed', tok, e.message); }
       }
     };
-    await Promise.all([run(), run(), run()]);
+    await Promise.all(Array.from({ length: HOLDER_WORKERS }, run));
   }
   holderInfo(p: Pool): { holders: number | null; top10: number | null; dev: number | null } {
     const h = this.holders.get(p.base!); const tok = this.tokens.get(p.base!);
@@ -938,6 +937,8 @@ export class Indexer extends EventEmitter {
 
 export function cmpLog(a: Log, b: Log) { return parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16) || parseInt(a.logIndex, 16) - parseInt(b.logIndex, 16); }
 const AHEAD = Number(process.env.RANGE_AHEAD || 10);
+const HOLDER_MAX_LOGS = Number(process.env.HOLDER_MAX_LOGS || 400_000);
+const HOLDER_WORKERS = Number(process.env.HOLDER_WORKERS || 3);
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const rnd = (x: number | null) => (x === null || !isFinite(x) ? null : Math.round(x * 100) / 100);

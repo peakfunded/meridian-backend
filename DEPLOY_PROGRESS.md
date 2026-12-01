@@ -22,3 +22,5 @@
 ## Next
 - set PUBLIC_RPS lower (Render egress IP shares Conduit public limit) and re-measure new-pool latency, CU, memory.
 - 11:41 ET set PUBLIC_RPS=15 (redeploy, warm restore expected)
+- 11:47 ET crash loop on restore ('supply' undefined: chunked snapshot raced token/pool parts). Fix pushed (tokens saved after pools, un-ready inconsistent pools, guard mark).
+- 11:44 ET live again after warm restore (ready in ~90s), mode wss
