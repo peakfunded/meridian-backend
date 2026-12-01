@@ -752,6 +752,7 @@ export class Indexer extends EventEmitter {
 
   // ---------------- launchpad graduation (Montra) ----------------
   pendingGrad = new Map<string, number>();
+  adoptMiss = new Set<string>();
   /** Montra LaunchHook Graduated(poolId): the only thing that puts a pool in Migrated. */
   onGrad(l: Log) {
     if (l.address.toLowerCase() !== MONTRA_HOOK || l.topics.length < 2) return;
@@ -785,8 +786,16 @@ export class Indexer extends EventEmitter {
   pqAtTick(p: Pool, tick: number) { return this.priceFromSqrt(p, Math.sqrt(1.0001 ** tick) * Q96); }
   /** Register + prepare pools graduated on Montra that this process has not seen (e.g. older than the backfill window). */
   async adopt(cards: { poolId: string; price?: string | null; graduatedAt?: number | null }[]) {
-    const ids = cards.map(c => c.poolId.toLowerCase()).filter(id => !this.pools.has(id));
-    if (ids.length) await this.resolveV4(ids);
+    const ids = [...new Set(cards.map(c => c.poolId.toLowerCase()))].filter(id => !this.pools.has(id) && !this.adoptMiss.has(id));
+    if (ids.length) {
+      // one filtered getLogs over the last ~8 days (Initialize for just these poolIds); never a 0→head range scan
+      const head = this.head || parseInt(await rpc<string>('eth_blockNumber'), 16);
+      try {
+        const logs = await rpc<Log[]>('eth_getLogs', [{ fromBlock: '0x' + Math.max(0, head - 7_000_000).toString(16), toBlock: 'latest', address: Object.keys(V4_MANAGERS), topics: [T.V4_INIT, ids.slice(0, 80)] }], 20000);
+        for (const l of logs) this.regV4(l);
+      } catch { /* retry next cycle */ return; }
+      for (const id of ids.slice(0, 80)) if (!this.pools.has(id)) { if (this.adoptMiss.size > 5000) this.adoptMiss.clear(); this.adoptMiss.add(id); }
+    }
     const need: string[] = [];
     for (const c of cards) { const p = this.pools.get(c.poolId.toLowerCase()); if (p && !p.ready) need.push(p.t0, p.t1); }
     if (need.length) await this.ensureTokens(need).catch(() => {});
