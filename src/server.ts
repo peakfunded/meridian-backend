@@ -136,7 +136,7 @@ const server = http.createServer((req, res) => {
         hypeUsd: ix.hypeUsd(), quotes: Object.fromEntries(ix.quoteUsd), pools: ix.pools.size, tokens: ix.tokens.size,
         clients: clients.size, uptimeSec: Math.round((Date.now() - ix.startedAt) / 1000), pollMs: ix.lat.pollMs, polls: ix.lat.polls,
         rpc: { calls: rpcStats.calls, errors: rpcStats.errors, lastLatencyMs: rpcStats.lastLatencyMs, publicRateLimited: rpcStats.publicRateLimited },
-        feed: { mode: ix.lat.mode, ws: ix.cws ? { up: ix.cws.up, ...ix.cws.stats, msSinceLastMsg: ix.cws.lastMsg ? Date.now() - ix.cws.lastMsg : null } : null, wsLogs: ix.lat.wsLogs, gapFills: ix.lat.gapFills, gapLogs: ix.lat.gapLogs, recons: ix.lat.recons, reconMissed: ix.lat.reconMissed, transferPolls: ix.lat.transferPolls, makers: ix.makerStats },
+        feed: { mode: ix.lat.mode, ws: ix.cws ? { up: ix.cws.up, ...ix.cws.stats, msSinceLastMsg: ix.cws.lastMsg ? Date.now() - ix.cws.lastMsg : null } : null, wsLogs: ix.lat.wsLogs, gapFills: ix.lat.gapFills, gapLogs: ix.lat.gapLogs, recons: ix.lat.recons, reconMissed: ix.lat.reconMissed, transferPolls: ix.lat.transferPolls, makers: ix.makerStats }, holders: ix.holderReport(),
         cu: cuReport(), persist: persist.status(),
         mem: Math.round(process.memoryUsage().rss / 1e6) + 'MB', heap: Math.round(process.memoryUsage().heapUsed / 1e6) + 'MB',
       });

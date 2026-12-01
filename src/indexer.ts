@@ -48,6 +48,8 @@ export class Indexer extends EventEmitter {
   private tokenWait = new Map<string, Promise<void>>();
   private makerQueue: { pool: Pool; tr: Trade }[] = [];
   private holderQueue: string[] = [];
+  holderAddrs = 0; holderStats = { ready: 0, failed: 0 };
+  holderReport() { let live = 0; for (const h of this.holders.values()) if (h.state === 'ready') live += h.bal.size; return { tracked: this.holders.size, queued: this.holderQueue.length, ...this.holderStats, addrs: live, budget: HOLDER_MAX_ADDRS }; }
 
   constructor() { super(); for (const s of STABLES) this.quoteUsd.set(s, 1); this.setMaxListeners(0); }
 
@@ -624,12 +626,15 @@ export class Indexer extends EventEmitter {
           const to = this.processed;
           // stream ranges in order and apply as we go (never hold a token's whole Transfer history in memory)
           const scan = async (from: number) => {
-            h.bal.clear(); let n = 0, mint = false; const step = 500_000;
+            this.holderAddrs -= h.bal.size; h.bal.clear(); h.count = 0; let n = 0, mint = false; const step = HOLDER_STEP;
             for (let s = from; s <= to; s += step) {
               const logs = await getLogsRange({ address: tok, topics: [T.TRANSFER] }, s, Math.min(to, s + step - 1));
               logs.sort(cmpLog); n += logs.length;
+              const before = h.bal.size;
               for (const l of logs) { if (!mint && addr(l.topics[1] || '0x0') === NATIVE) mint = true; this.applyTransfer(h, l); }
+              this.holderAddrs += h.bal.size - before;
               if (n > HOLDER_MAX_LOGS) throw new Error('too many transfers (' + n + ')');
+              if (this.holderAddrs > HOLDER_MAX_ADDRS) throw new Error('holder address budget exhausted (' + this.holderAddrs + ')');
             }
             return mint;
           };
@@ -637,7 +642,8 @@ export class Indexer extends EventEmitter {
           if (!(await scan(from)) && from > 0) await scan(0); // mint precedes our window: redo from genesis
           for (const l of h.buf) if (parseInt(l.blockNumber, 16) > to) this.applyTransfer(h, l);
           h.buf = []; h.state = 'ready';
-        } catch (e: any) { h.state = 'failed'; h.buf = []; h.bal.clear(); console.log('[holders] failed', tok, e.message); }
+          this.holderStats.ready++;
+        } catch (e: any) { h.state = 'failed'; h.buf = []; this.holderAddrs -= h.bal.size; h.bal.clear(); this.holderStats.failed++; console.log('[holders] failed', tok, e.message); }
       }
     };
     await Promise.all(Array.from({ length: HOLDER_WORKERS }, run));
@@ -939,6 +945,8 @@ export function cmpLog(a: Log, b: Log) { return parseInt(a.blockNumber, 16) - pa
 const AHEAD = Number(process.env.RANGE_AHEAD || 10);
 const HOLDER_MAX_LOGS = Number(process.env.HOLDER_MAX_LOGS || 400_000);
 const HOLDER_WORKERS = Number(process.env.HOLDER_WORKERS || 3);
+const HOLDER_STEP = Number(process.env.HOLDER_STEP || 50_000);
+const HOLDER_MAX_ADDRS = Number(process.env.HOLDER_MAX_ADDRS || 400_000);
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const r2 = (x: number) => Math.round(x * 100) / 100;
 const rnd = (x: number | null) => (x === null || !isFinite(x) ? null : Math.round(x * 100) / 100);

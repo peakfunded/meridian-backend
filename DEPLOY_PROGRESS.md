@@ -24,3 +24,4 @@
 - 11:41 ET set PUBLIC_RPS=15 (redeploy, warm restore expected)
 - 11:47 ET crash loop on restore ('supply' undefined: chunked snapshot raced token/pool parts). Fix pushed (tokens saved after pools, un-ready inconsistent pools, guard mark).
 - 11:44 ET live again after warm restore (ready in ~90s), mode wss
+- 11:52 ET heap OOM (exit 134) from holder backfill buffering up to 400k Transfer logs x3 workers. Fixed (streamed ranges, HOLDER_MAX_LOGS=80000, HOLDER_WORKERS=2, HEAP_MB=380), pushed + env set.
