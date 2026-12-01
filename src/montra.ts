@@ -15,7 +15,7 @@ async function getJson(path: string, ms = 8000): Promise<any | null> {
 }
 
 export class MontraSync {
-  stats = { lists: 0, details: 0, adopted: 0, onchainGrads: 0, lastListAt: 0, lastErr: '' };
+  stats = { lists: 0, details: 0, adopted: 0, onchainGrads: 0, lastListAt: 0, lastErr: '', step: '' };
   private want = new Set<string>(); // pool ids someone asked about (token page) — detail refresh
   constructor(private ix: Indexer) {}
   request(p: Pool) { if (this.ix.isMontra(p) && this.want.size < 200) this.want.add(p.id); }
@@ -38,6 +38,7 @@ export class MontraSync {
   private async listLoop() {
     for (;;) {
       try {
+        this.stats.step = 'fetch';
         const g = await getJson('/api/tokens?stage=graduated&sort=graduated&limit=100');
         const s = await getJson('/api/tokens?stage=graduating&sort=progress&limit=100');
         const cards: any[] = [...(g?.tokens || []), ...(s?.tokens || [])];
@@ -51,8 +52,12 @@ export class MontraSync {
           if (gAt && (!p.grad || gAt / 1000 < p.grad)) { p.grad = Math.floor(gAt / 1000); }
           p.mprog = typeof c.graduation?.progressBps === 'number' ? c.graduation.progressBps : p.mprog;
         }
-        if (adopt.length) { await this.ix.adopt(adopt.slice(0, 60)); this.stats.adopted += Math.min(60, adopt.length); }
-        this.stats.lists++; this.stats.lastListAt = Date.now();
+        this.stats.lists++; this.stats.lastListAt = Date.now(); this.stats.step = 'adopt ' + adopt.length;
+        if (adopt.length) {
+          const ok = await Promise.race([this.ix.adopt(adopt.slice(0, 60)).then(() => true), sleep(45_000).then(() => false)]);
+          if (ok) this.stats.adopted += Math.min(60, adopt.length); else this.stats.lastErr = 'adopt timeout';
+        }
+        this.stats.step = 'idle';
       } catch (e: any) { this.stats.lastErr = 'list ' + (e?.message || e); }
       await sleep(60_000);
     }
