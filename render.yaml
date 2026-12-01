@@ -11,7 +11,13 @@ services:
       - key: NODE_VERSION
         value: "22"
       - key: POLL_MS
-        value: "100"
+        value: "100"         # HTTP-poll fallback cadence (used only while the WSS feed is down)
+      - key: RPC_HTTP_URL    # Conduit keyed HTTPS endpoint (secret; set in the Render dashboard)
+        sync: false
+      - key: RPC_WS_URL      # Conduit keyed WSS endpoint: eth_subscribe newHeads + logs (secret)
+        sync: false
+      - key: KEYED_CU_PER_S  # cap on keyed-HTTP overflow spend: 25 CU/s ~= 65M CU per 30 days (free plan = 100M)
+        value: "25"
       - key: REDIS_URL
         fromService: { type: keyvalue, name: meridian-cache, property: connectionString }
   - type: keyvalue

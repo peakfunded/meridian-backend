@@ -1,8 +1,10 @@
 import { EventEmitter } from 'events';
 import {
   T, V4_MANAGERS, V4_HOOKS, FACTORIES, Kind, LIVE_TOPICS, NATIVE, QUOTES, STABLES, HYPE_LIKE, MONTRA_LAUNCHER,
-  BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE, ELEOS_LAUNCHER,
+  BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE, ELEOS_LAUNCHER, RPC_WSS, WS_SUB_HEADS, WS_COALESCE_MS, RECON_MS, TRANSFER_POLL_MS,
 } from './config';
+import { ChainWS } from './chainws';
+import { rpcPhase, markLive } from './rpc';
 import { rpc, rpcBatch, getLogsRange, Log, word, u, sN, s256, addr, decodeString, SEL, balanceOfData, hex } from './rpc';
 import { CandleSet, Bar } from './candles';
 import { publicImageUrl, imageFromTokenUri, dexscreenerImages, geckoImages, fetchIpfs, ipfsCid, ImgCache, montraImage } from './media';
@@ -41,7 +43,8 @@ export class Indexer extends EventEmitter {
   quoteUsd = new Map<string, number>([[STABLES.values().next().value as string, 1]]);
   anchor = new Map<string, Map<string, { usd: number; w: number; t: number }>>();
   head = 0; processed = 0; ready = false; startedAt = Date.now();
-  lat = { pollMs: 0, lastLagBlocks: 0, polls: 0, logs: 0, lastBlockSeenMs: 0, samples: [] as number[] };
+  lat = { pollMs: 0, lastLagBlocks: 0, polls: 0, logs: 0, lastBlockSeenMs: 0, samples: [] as number[], mode: 'starting' as 'starting' | 'wss' | 'http-poll', wsLogs: 0, gapFills: 0, gapLogs: 0, recons: 0, reconMissed: 0, transferPolls: 0 };
+  cws: ChainWS | null = null;
   private tokenWait = new Map<string, Promise<void>>();
   private makerQueue: { pool: Pool; tr: Trade }[] = [];
   private holderQueue: string[] = [];
@@ -699,27 +702,116 @@ export class Indexer extends EventEmitter {
     const cols = this.columns(); for (const p of [...cols.new, ...cols.stretch, ...cols.migrated]) { this.queueHolders(p.base!, false, p.cB); this.resolveCreator(p).catch(() => {}); }
   }
 
+  // ---------------- live: Conduit WSS push (primary) + HTTP polling (fallback) ----------------
+  private q: Promise<void> = Promise.resolve();
+  private enqueue(fn: () => Promise<void>) { this.q = this.q.then(fn).catch(e => console.log('[live] ingest error', e?.message || e)); return this.q; }
+  private seenLogs = new Map<number, Set<number>>(); private dedupeFloor = 0; private maxSeenB = 0;
+  /** true the first time a (block, logIndex) is seen; logs at/below the floor count as already processed */
+  private fresh(l: Log) {
+    const b = parseInt(l.blockNumber, 16), i = parseInt(l.logIndex, 16);
+    if (b <= this.dedupeFloor) return false;
+    let st = this.seenLogs.get(b); if (!st) { this.seenLogs.set(b, st = new Set()); }
+    if (st.has(i)) return false; st.add(i);
+    if (b > this.maxSeenB) { this.maxSeenB = b; if (this.seenLogs.size > 3500) { const cut = b - 3000; for (const k of this.seenLogs.keys()) if (k < cut) this.seenLogs.delete(k); this.dedupeFloor = Math.max(this.dedupeFloor, cut - 1); } }
+    return true;
+  }
+  private async ingestFresh(logs: Log[], seenAt: number, advance: boolean) {
+    const f = logs.filter(l => !l.removed && this.fresh(l)); if (!f.length) return;
+    f.sort(cmpLog);
+    if (advance) { const mb = parseInt(f[f.length - 1].blockNumber, 16); if (mb > this.processed) this.processed = mb; if (mb > this.head) this.head = mb; }
+    await this.ingest(f, seenAt);
+  }
+  private wsBuf: Log[] = []; private wsBufAt = 0; private wsTimer: NodeJS.Timeout | null = null; private wsHold = false; private holdBuf: { logs: Log[]; at: number }[] = [];
+  private flushWs() {
+    this.wsTimer = null; const b = this.wsBuf, at = this.wsBufAt; this.wsBuf = []; this.wsBufAt = 0; if (!b.length) return;
+    if (this.wsHold) { this.holdBuf.push({ logs: b, at }); return; }
+    this.lat.wsLogs += b.length; this.enqueue(() => this.ingestFresh(b, at, true));
+  }
+  private startWs() {
+    const ws = new ChainWS(RPC_WSS, LIVE_TOPICS.filter(t => t !== T.TRANSFER), WS_SUB_HEADS); this.cws = ws;
+    ws.on('log', (l: Log, at: number) => {
+      // a log from a newer block flushes the previous block's batch immediately (keeps per-tx logs together)
+      if (this.wsBuf.length && this.wsBuf[this.wsBuf.length - 1].blockNumber !== l.blockNumber) { if (this.wsTimer) clearTimeout(this.wsTimer); this.flushWs(); }
+      this.wsBuf.push(l); if (!this.wsBufAt) this.wsBufAt = at;
+      if (!this.wsTimer) this.wsTimer = setTimeout(() => this.flushWs(), WS_COALESCE_MS);
+    });
+    let lastBlockEmit = 0;
+    ws.on('head', (n: number) => {
+      if (n > this.head) this.head = n; this.lat.lastBlockSeenMs = Date.now();
+      const now = Date.now(); if (now - lastBlockEmit >= 250) { lastBlockEmit = now; this.lat.lastLagBlocks = this.head - this.processed; this.emit('block', this.processed, this.head); }
+    });
+    ws.on('up', () => { this.gapFill().catch(e => console.log('[ws] gap fill error', e?.message)); });
+    ws.start();
+  }
+  /** after (re)subscribing: fetch blocks we may have missed over HTTP, while holding new WS logs so order is kept */
+  private async gapFill() {
+    this.wsHold = true;
+    try {
+      const bn = parseInt(await rpc<string>('eth_blockNumber', [], 5000, { maxWaitMs: 0 }), 16); if (bn > this.head) this.head = bn;
+      const from = this.processed + 1;
+      if (bn >= from) {
+        const logs = await getLogsRange({ topics: [LIVE_TOPICS.filter(t => t !== T.TRANSFER)] }, from, bn);
+        this.lat.gapFills++; this.lat.gapLogs += logs.length;
+        if (bn - from > 5) console.log(`[ws] gap fill ${bn - from + 1} blocks, ${logs.length} logs`);
+        const at = Date.now(); await this.enqueue(() => this.ingestFresh(logs, at, true));
+        if (bn > this.processed) this.processed = bn;
+      }
+    } finally {
+      this.wsHold = false; const held = this.holdBuf; this.holdBuf = [];
+      for (const h of held) { this.lat.wsLogs += h.logs.length; this.enqueue(() => this.ingestFresh(h.logs, h.at, true)); }
+    }
+  }
+  /** holder Transfers are not on the WS subscription (volume/CU); poll them over the free public lane */
+  private tProcessed = 0;
+  private async pollTransfers() {
+    const to = this.head; if (to <= this.tProcessed) return;
+    const from = Math.max(this.tProcessed + 1, to - 2000);
+    const logs = await getLogsRange({ topics: [T.TRANSFER] }, from, to);
+    this.tProcessed = to; this.lat.transferPolls++;
+    if (logs.length) { const at = Date.now(); await this.enqueue(() => this.ingestFresh(logs, at, false)); }
+  }
+  /** periodic safety net: re-read the last ~60s over HTTP and ingest anything the socket dropped */
+  private async reconcile() {
+    const to = this.processed - 5, from = Math.max(this.dedupeFloor + 1, to - 600); if (to <= from) return;
+    const logs = await getLogsRange({ topics: [LIVE_TOPICS.filter(t => t !== T.TRANSFER)] }, from, to);
+    const miss = logs.filter(l => { const st = this.seenLogs.get(parseInt(l.blockNumber, 16)); return !l.removed && !(st && st.has(parseInt(l.logIndex, 16))); });
+    this.lat.recons++;
+    if (miss.length) { this.lat.reconMissed += miss.length; console.log(`[ws] reconcile: ${miss.length} logs missed by socket in blocks ${from}-${to}, ingesting`); const at = Date.now(); await this.enqueue(() => this.ingestFresh(miss, at, false)); }
+  }
+
   async live() {
-    let emptyStreak = 0;
+    if (rpcPhase.startup) { rpcPhase.startup = false; console.log(`[rpc] startup done; one-off keyed spend ${rpcPhase.startupSpent} CU`); markLive(); }
+    this.dedupeFloor = this.processed; this.tProcessed = this.processed;
+    if (RPC_WSS) this.startWs(); else console.log('[live] no RPC_WS_URL: HTTP polling only');
+    let emptyStreak = 0, lastRecon = Date.now(), lastT = 0;
     for (;;) {
       const t0 = Date.now();
       try {
+        if (this.cws?.up && !this.wsHold) {
+          this.lat.mode = 'wss';
+          if (this.holders.size && t0 - lastT >= TRANSFER_POLL_MS) { lastT = t0; await this.pollTransfers(); }
+          if (t0 - lastRecon >= RECON_MS) { lastRecon = t0; await this.reconcile(); }
+          await sleep(50); continue;
+        }
+        if (this.cws?.up) { await sleep(20); continue; } // gap fill in progress
+        this.lat.mode = 'http-poll';
         const lag = this.head - this.processed;
         let logs: Log[]; let bn: number;
         if (lag > 1500 || emptyStreak > 20) {
           bn = parseInt(await rpc<string>('eth_blockNumber'), 16);
           const to = Math.min(bn, this.processed + 2000);
           logs = await getLogsRange({ topics: [LIVE_TOPICS] }, this.processed + 1, to);
-          this.head = bn; logs.sort(cmpLog); await this.ingest(logs); this.processed = to; emptyStreak = 0;
+          this.head = Math.max(this.head, bn); const at = Date.now(); await this.enqueue(() => this.ingestFresh(logs, at, false)); this.processed = Math.max(this.processed, to); emptyStreak = 0;
         } else {
           const [b, lg] = await rpcBatch([['eth_blockNumber', []], ['eth_getLogs', [{ fromBlock: hex(this.processed + 1), toBlock: 'latest', topics: [LIVE_TOPICS] }]]], 5000);
           bn = b ? parseInt(b, 16) : this.head; this.head = Math.max(this.head, bn);
           logs = (lg || []) as Log[];
           if (logs.length) {
-            logs.sort(cmpLog); await this.ingest(logs);
+            const at = Date.now(); await this.enqueue(() => this.ingestFresh(logs, at, false));
             this.processed = Math.max(this.processed, parseInt(logs[logs.length - 1].blockNumber, 16)); emptyStreak = 0;
           } else if (bn > this.processed + 3) emptyStreak++;
         }
+        this.tProcessed = this.processed;
         this.lat.polls++; this.lat.pollMs = Date.now() - t0; this.lat.lastLagBlocks = this.head - this.processed;
         this.emit('block', this.processed, this.head);
       } catch (e: any) {
@@ -729,11 +821,11 @@ export class Indexer extends EventEmitter {
     }
   }
 
-  private async ingest(logs: Log[]) {
+  private async ingest(logs: Log[], seenAt?: number) {
     const now = Date.now();
     const rel = logs.filter(l => !l.removed && (l.topics[0] === T.TRANSFER ? this.holders.has(l.address.toLowerCase()) : true));
     if (rel.length) { this.lat.lastBlockSeenMs = now; this.lat.logs += rel.length; }
-    await this.processLogs(rel, true);
+    if (rel.length) await this.processLogs(rel, true, seenAt);
   }
 
   async refreshSupplies() { // burns/mints change supply; refresh active bases every 5 min

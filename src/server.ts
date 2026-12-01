@@ -4,7 +4,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { Indexer, Pool, Trade } from './indexer';
 import { Bar } from './candles';
 import { PORT, TF, CHAIN_ID, EXPLORER, PULSE } from './config';
-import { rpcStats } from './rpc';
+import { rpcStats, cuReport } from './rpc';
 import { Persist } from './persist';
 import { ipfsCid, fetchIpfs } from './media';
 
@@ -121,11 +121,14 @@ const server = http.createServer((req, res) => {
         ok: true, ready: ix.ready, chainId: CHAIN_ID, block: ix.processed, head: ix.head, lagBlocks: ix.head - ix.processed,
         hypeUsd: ix.hypeUsd(), quotes: Object.fromEntries(ix.quoteUsd), pools: ix.pools.size, tokens: ix.tokens.size,
         clients: clients.size, uptimeSec: Math.round((Date.now() - ix.startedAt) / 1000), pollMs: ix.lat.pollMs, polls: ix.lat.polls,
-        rpc: { calls: rpcStats.calls, errors: rpcStats.errors, lastLatencyMs: rpcStats.lastLatencyMs }, persist: persist.status(),
+        rpc: { calls: rpcStats.calls, errors: rpcStats.errors, lastLatencyMs: rpcStats.lastLatencyMs, publicRateLimited: rpcStats.publicRateLimited },
+        feed: { mode: ix.lat.mode, ws: ix.cws ? { up: ix.cws.up, ...ix.cws.stats, msSinceLastMsg: ix.cws.lastMsg ? Date.now() - ix.cws.lastMsg : null } : null, wsLogs: ix.lat.wsLogs, gapFills: ix.lat.gapFills, gapLogs: ix.lat.gapLogs, recons: ix.lat.recons, reconMissed: ix.lat.reconMissed, transferPolls: ix.lat.transferPolls },
+        cu: cuReport(), persist: persist.status(),
         mem: Math.round(process.memoryUsage().rss / 1e6) + 'MB', heap: Math.round(process.memoryUsage().heapUsed / 1e6) + 'MB',
       });
     }
     if (parts[0] === 'pulse') return json(req, res, 200, { ready: ix.ready, block: ix.processed, hypeUsd: ix.hypeUsd(), rules: PULSE, ...snapshot }, 'public, max-age=1');
+    if (parts[0] === 'usage') return json(req, res, 200, cuReport());
     if (parts[0] === 'latency') return json(req, res, 200, { recentNewPools: stats.newPools.slice(-20), pollMs: ix.lat.pollMs, lagBlocks: ix.head - ix.processed, rpcLatencyMs: rpcStats.lastLatencyMs, serverNow: Date.now() });
     const id = parts[1];
     if (parts[0] === 'img' && id) {

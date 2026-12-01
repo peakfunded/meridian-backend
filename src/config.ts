@@ -3,8 +3,24 @@ const env = process.env;
 const num = (k: string, d: number) => (env[k] !== undefined && env[k] !== '' ? Number(env[k]) : d);
 
 export const CHAIN_ID = 99901;
+// Public (unkeyed, free, 25 req/s) HTTP endpoint(s) — default lane for all HTTP calls.
 export const RPC_HTTP = (env.RPC_HTTP || 'https://rpc.elysium.kinetiq.xyz').split(',').map(s => s.trim()).filter(Boolean);
-export const RPC_WSS = (env.RPC_WSS || '').trim(); // public WSS returns 401; optional keyed endpoint
+// Keyed Conduit endpoints (secret; Render env vars RPC_HTTP_URL / RPC_WS_URL, sync:false). Never logged.
+export const RPC_HTTP_KEYED = (env.RPC_HTTP_URL || '').trim();
+export const RPC_WSS = (env.RPC_WS_URL || env.RPC_WSS || '').trim();
+export const WS_SUB_HEADS = env.WS_SUB_HEADS !== '0';
+export const WS_COALESCE_MS = num('WS_COALESCE_MS', 6);
+export const RECON_MS = num('RECON_MS', 60_000);
+export const TRANSFER_POLL_MS = num('TRANSFER_POLL_MS', 1000);
+
+// ---- secret redaction: scrub the key / keyed URLs from anything we print ----
+const SECRETS = [env.CONDUIT_KEY, env.RPC_HTTP_URL, env.RPC_WS_URL].map(s => (s || '').trim()).filter(s => s.length >= 8)
+  .sort((a, b) => b.length - a.length);
+export function redact(s: string): string { let o = String(s); for (const k of SECRETS) o = o.split(k).join('<redacted>'); return o; }
+for (const m of ['log', 'error', 'warn', 'info'] as const) {
+  const orig = console[m].bind(console);
+  (console as any)[m] = (...a: any[]) => orig(...a.map(x => typeof x === 'string' ? redact(x) : x instanceof Error ? redact(x.stack || x.message) : (x && typeof x === 'object' ? (() => { try { return JSON.parse(redact(JSON.stringify(x))); } catch { return x; } })() : x)));
+}
 export const EXPLORER = 'https://elysium.kinetiq.xyz/explorer';
 export const PORT = num('PORT', 8080);
 export const POLL_MS = num('POLL_MS', 120); // chain blocks are ~100ms

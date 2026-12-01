@@ -1,4 +1,4 @@
-import { RPC_HTTP } from './config';
+import { RPC_HTTP, RPC_HTTP_KEYED, redact } from './config';
 
 export interface Log {
   address: string; topics: string[]; data: string; blockNumber: string; transactionHash: string;
@@ -7,43 +7,99 @@ export interface Log {
 
 class RpcError extends Error { constructor(public code: number, msg: string) { super(msg); } }
 
-let rr = 0;
-const health = RPC_HTTP.map(url => ({ url, fails: 0, until: 0, lat: 0 }));
-export const rpcStats = { calls: 0, errors: 0, lastLatencyMs: 0, endpoints: health };
-
-function pick() {
+// ---------- lanes ----------
+// public: Conduit public endpoint(s) — free (no CUs) but 25 req/s. Every HTTP call goes here first,
+//         paced by a token bucket (items in a batch count individually).
+// keyed:  RPC_HTTP_URL (Conduit API key) — 250 req/s but every call burns CUs from the 100M/month
+//         free plan. Used only as overflow when the public bucket is empty / rate-limited, and only
+//         while the keyed CU budget bucket (KEYED_CU_PER_S) has room. Never logged.
+const CU: Record<string, number> = { eth_chainId: 0, net_version: 0, eth_blockNumber: 10, eth_subscribe: 10, eth_unsubscribe: 10,
+  eth_getTransactionByHash: 15, eth_getTransactionReceipt: 15, eth_getBlockByNumber: 15, eth_getBalance: 20, eth_getCode: 20,
+  eth_call: 75, eth_getLogs: 75, eth_estimateGas: 100, eth_getBlockReceipts: 200 };
+export const cuOf = (m: string) => CU[m] ?? 10;
+const PUBLIC_RPS = Number(process.env.PUBLIC_RPS || 20);
+const KEYED_CU_PER_S = Number(process.env.KEYED_CU_PER_S || 25); // 25 CU/s ~= 65M CU / 30 days
+const KEYED_BURST = KEYED_CU_PER_S * 600;
+type Ep = { url: string; keyed: boolean; fails: number; until: number; lat: number };
+const pubEps: Ep[] = RPC_HTTP.map(url => ({ url, keyed: false, fails: 0, until: 0, lat: 0 }));
+const keyEp: Ep | null = RPC_HTTP_KEYED ? { url: RPC_HTTP_KEYED, keyed: true, fails: 0, until: 0, lat: 0 } : null;
+const bucket = { pub: PUBLIC_RPS, pubAt: Date.now(), cu: KEYED_BURST, cuAt: Date.now() };
+/** cold start (backfill of ~3h + metadata for thousands of tokens) may spend a one-off keyed allowance
+ *  in parallel with the public lane so the indexer is ready in ~2 min instead of ~15. */
+export const rpcPhase = { startup: true, startupCu: Number(process.env.STARTUP_KEYED_CU || 3_000_000), startupSpent: 0 };
+function refill() {
   const now = Date.now();
-  const ok = health.filter(h => h.until <= now);
-  const list = ok.length ? ok : health;
-  return list[(rr++) % list.length];
+  bucket.pub = Math.min(PUBLIC_RPS, bucket.pub + (now - bucket.pubAt) / 1000 * PUBLIC_RPS); bucket.pubAt = now;
+  bucket.cu = Math.min(KEYED_BURST, bucket.cu + (now - bucket.cuAt) / 1000 * KEYED_CU_PER_S); bucket.cuAt = now;
 }
+export const rpcStats = {
+  calls: 0, errors: 0, lastLatencyMs: 0, publicCalls: 0, publicItems: 0, keyedCalls: 0, keyedItems: 0, keyedCu: 0, wsCu: 0,
+  byMethodKeyed: {} as Record<string, number>, since: Date.now(), publicRateLimited: 0,
+};
+let liveBase: { t: number; keyed: number; ws: number } | null = null;
+export function markLive() { liveBase = { t: Date.now(), keyed: rpcStats.keyedCu, ws: rpcStats.wsCu }; }
+export function addWsCu(n: number) { rpcStats.wsCu += n; }
+export function cuReport() {
+  const b = liveBase || { t: rpcStats.since, keyed: 0, ws: 0 };
+  const hrs = (Date.now() - b.t) / 3.6e6; const total = rpcStats.keyedCu - b.keyed + rpcStats.wsCu - b.ws;
+  const perMonth = hrs > 0 ? total / hrs * 24 * 30 : 0;
+  return { steadyStateSinceIso: liveBase ? new Date(liveBase.t).toISOString() : null, steadyHours: +hrs.toFixed(3), steadyCu: total, cuPerSec: hrs > 0 ? +(total / hrs / 3600).toFixed(2) : 0, keyedHttpCu: rpcStats.keyedCu, wsCu: rpcStats.wsCu,
+    projectedCuPerMonth: Math.round(perMonth), freeTierPct: +(perMonth / 1e8 * 100).toFixed(2), keyedBudgetCuPerS: KEYED_CU_PER_S,
+    startupKeyedCu: rpcPhase.startupSpent, steadyKeyedCu: rpcStats.keyedCu - rpcPhase.startupSpent, keyedCalls: rpcStats.keyedCalls, keyedItems: rpcStats.keyedItems, byMethodKeyed: rpcStats.byMethodKeyed,
+    publicCalls: rpcStats.publicCalls, publicItems: rpcStats.publicItems, publicRateLimited: rpcStats.publicRateLimited,
+    note: 'CU weights from docs.conduit.xyz/rpc-nodes/information/compute-units; WS notifications counted at 0 CU (only eth_subscribe is metered per docs)' };
+}
+const sleepMs = (ms: number) => new Promise(r => setTimeout(r, ms));
 
-async function post(body: unknown, timeoutMs: number): Promise<any> {
-  let lastErr: any;
+/** choose a lane for n items costing cu; waits for the public bucket unless keyed budget allows overflow. */
+async function lane(n: number, cu: number, preferKeyed: boolean, maxWaitMs: number): Promise<Ep> {
+  const t0 = Date.now();
+  for (;;) {
+    refill(); const now = Date.now();
+    const pub = pubEps.filter(e => e.until <= now);
+    const st = rpcPhase.startup && rpcPhase.startupCu - rpcPhase.startupSpent >= cu;
+    const keyOk = keyEp && keyEp.until <= now && (st || bucket.cu >= cu);
+    const take = () => { if (st) rpcPhase.startupSpent += cu; else bucket.cu -= cu; return keyEp!; };
+    if (preferKeyed && keyOk) return take();
+    if (pub.length && bucket.pub >= Math.min(n, PUBLIC_RPS)) { bucket.pub -= n; return pub[(rr++) % pub.length]; }
+    if (keyOk && (st || Date.now() - t0 >= maxWaitMs || !pub.length)) return take();
+    if (!pub.length && !keyEp) return pubEps[(rr++) % pubEps.length];
+    await sleepMs(Math.max(5, Math.ceil((n - bucket.pub) / PUBLIC_RPS * 1000)));
+  }
+}
+let rr = 0;
+const methodsOf = (body: any): string[] => (Array.isArray(body) ? body : [body]).map((x: any) => x.method);
+
+export interface RpcOpts { keyed?: boolean; maxWaitMs?: number }
+async function post(body: unknown, timeoutMs: number, o: RpcOpts = {}): Promise<any> {
+  let lastErr: any; const ms = methodsOf(body); const n = ms.length; const cu = ms.reduce((a, m) => a + cuOf(m), 0);
   for (let attempt = 0; attempt < 4; attempt++) {
-    const ep = pick();
+    const ep = await lane(n, cu, !!o.keyed, attempt ? 0 : (o.maxWaitMs ?? 250));
     const ctl = new AbortController();
     const timer = setTimeout(() => ctl.abort(), timeoutMs);
     const t0 = Date.now();
     try {
       rpcStats.calls++;
+      if (ep.keyed) { rpcStats.keyedCalls++; rpcStats.keyedItems += n; rpcStats.keyedCu += cu; for (const m of ms) rpcStats.byMethodKeyed[m] = (rpcStats.byMethodKeyed[m] || 0) + 1; }
+      else { rpcStats.publicCalls++; rpcStats.publicItems += n; }
       const r = await fetch(ep.url, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body), signal: ctl.signal });
-      if (r.status === 429 || r.status >= 500) throw new Error('http ' + r.status);
+      if (r.status === 429 || r.status >= 500) { if (!ep.keyed && r.status === 429) { rpcStats.publicRateLimited++; bucket.pub = Math.min(bucket.pub, 0); } throw new Error('http ' + r.status + (ep.keyed ? ' (keyed)' : ' (public)')); }
+      if (r.status === 401 || r.status === 403) { ep.until = Date.now() + 60000; throw new Error('http ' + r.status + (ep.keyed ? ' (keyed: key rejected or CU limit reached)' : '')); }
       const j = await r.json();
-      if (!Array.isArray(j) && j?.error?.code === -32017) throw new Error('rate limited');
+      if (!Array.isArray(j) && j?.error?.code === -32017) { if (!ep.keyed) rpcStats.publicRateLimited++; throw new Error('rate limited'); }
       ep.lat = Date.now() - t0; rpcStats.lastLatencyMs = ep.lat; ep.fails = 0;
       return j;
     } catch (e: any) {
-      rpcStats.errors++; lastErr = e; ep.fails++;
+      rpcStats.errors++; lastErr = new Error(redact(String(e?.message || e))); ep.fails++;
       if (ep.fails >= 3) ep.until = Date.now() + Math.min(30000, 1000 * ep.fails);
-      await new Promise(res => setTimeout(res, 100 * 2 ** attempt + Math.random() * 100));
+      await sleepMs(100 * 2 ** attempt + Math.random() * 100);
     } finally { clearTimeout(timer); }
   }
   throw lastErr;
 }
 
-export async function rpc<T = any>(method: string, params: unknown[] = [], timeoutMs = 8000): Promise<T> {
-  const j = await post({ jsonrpc: '2.0', id: 1, method, params }, timeoutMs);
+export async function rpc<T = any>(method: string, params: unknown[] = [], timeoutMs = 8000, o: RpcOpts = {}): Promise<T> {
+  const j = await post({ jsonrpc: '2.0', id: 1, method, params }, timeoutMs, o);
   if (j.error) throw new RpcError(j.error.code, j.error.message);
   return j.result as T;
 }
@@ -51,7 +107,7 @@ export async function rpc<T = any>(method: string, params: unknown[] = [], timeo
 /** JSON-RPC batch. The public Conduit RPC rate-limits items inside a batch (~7), so we send
  *  small batches in parallel and retry items that came back rate-limited. Returns results in
  *  order (null for items that errored for good). */
-export async function rpcBatch(calls: [string, unknown[]][], timeoutMs = 10000, size = 5, conc = 6): Promise<any[]> {
+export async function rpcBatch(calls: [string, unknown[]][], timeoutMs = 10000, size = 5, conc = 6, o: RpcOpts = {}): Promise<any[]> {
   if (!calls.length) return [];
   const out: any[] = new Array(calls.length).fill(null);
   let todo = calls.map((_, i) => i);
@@ -62,7 +118,7 @@ export async function rpcBatch(calls: [string, unknown[]][], timeoutMs = 10000, 
       while (ci < chunks.length) {
         const ch = chunks[ci++];
         try {
-          const j = await post(ch.map((idx, k) => ({ jsonrpc: '2.0', id: k, method: calls[idx][0], params: calls[idx][1] })), timeoutMs);
+          const j = await post(ch.map((idx, k) => ({ jsonrpc: '2.0', id: k, method: calls[idx][0], params: calls[idx][1] })), timeoutMs, o);
           const arr: any[] = Array.isArray(j) ? j : [j]; const byId = new Map(arr.map(x => [x.id, x]));
           ch.forEach((idx, k) => { const x = byId.get(k); if (x && !x.error) out[idx] = x.result; else if (!x || x.error?.code === -32017 || /rate/i.test(x.error?.message || '')) retry.push(idx); });
         } catch { retry.push(...ch); }
