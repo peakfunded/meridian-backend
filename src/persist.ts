@@ -19,6 +19,10 @@ export class Persist {
   }
   status() { return { enabled: !!this.redis || !!FILE, backend: this.redis ? 'redis' : FILE ? 'file' : 'none', lastSave: this.lastSave, bytes: this.lastBytes, level: this.level, restoredFromBlock: this.restoredFrom, err: this.lastErr || null }; }
 
+  /** one-off cold-start keyed CU allowance is shared across restarts for 6h (crash loops can't re-spend it) */
+  async startupSpent(): Promise<number> { try { return this.redis ? Number(await this.redis.get(KEY + ':startupcu')) || 0 : 0; } catch { return 0; } }
+  async setStartupSpent(n: number) { try { if (this.redis) await this.redis.set(KEY + ':startupcu', String(Math.round(n)), 'EX', 6 * 3600); } catch {} }
+
   async load(): Promise<boolean> {
     let buf: Buffer | null = null;
     if (this.redis) buf = await this.redis.getBuffer(KEY);
@@ -77,8 +81,9 @@ export class Persist {
 
   start() {
     if (!this.redis && !FILE) return;
-    const loop = async () => { try { if (this.ix.ready) await this.save(); } catch (e: any) { this.lastErr = e.message; } setTimeout(loop, 120_000); };
-    setTimeout(loop, 30_000);
+    // first snapshot as soon as we're ready (a crash before it would mean another cold backfill), then every 2 min
+    const loop = async () => { let ok = false; try { if (this.ix.ready) { await this.save(); ok = this.lastSave > 0; } } catch (e: any) { this.lastErr = e.message; } setTimeout(loop, ok ? 120_000 : 5_000); };
+    setTimeout(loop, 3_000);
   }
 }
 

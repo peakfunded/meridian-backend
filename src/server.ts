@@ -4,7 +4,7 @@ import { WebSocketServer, WebSocket } from 'ws';
 import { Indexer, Pool, Trade } from './indexer';
 import { Bar } from './candles';
 import { PORT, TF, CHAIN_ID, EXPLORER, PULSE } from './config';
-import { rpcStats, cuReport } from './rpc';
+import { rpcStats, cuReport, rpcPhase } from './rpc';
 import { Persist } from './persist';
 import { ipfsCid, fetchIpfs } from './media';
 
@@ -254,6 +254,10 @@ setInterval(flushPulse, FLUSH_MS);
 server.listen(PORT, () => console.log(`[http] listening on :${PORT}`));
 
 (async () => {
+  rpcPhase.startupSpent = await persist.startupSpent();
+  if (rpcPhase.startupSpent) console.log(`[rpc] startup keyed allowance already used ${rpcPhase.startupSpent} CU (shared across restarts)`);
+  const spentTimer = setInterval(() => { if (rpcPhase.startup) persist.setStartupSpent(rpcPhase.startupSpent); else clearInterval(spentTimer); }, 5000);
+  persist.start();
   const restored = await persist.load().catch(e => { console.log('[persist] load failed', e.message); return false; });
   if (!restored) await ix.backfill();
   else await ix.catchUp();
@@ -261,6 +265,6 @@ server.listen(PORT, () => console.log(`[http] listening on :${PORT}`));
   ix.live();
   ix.makerWorker(); ix.holderWorker(); ix.refreshSupplies();
   ix.imageWorker(() => [...new Set(Object.values(snapshot).flat().map(r => r.token))]);
-  persist.start();
+  persist.setStartupSpent(rpcPhase.startupSpent);
 })().catch(e => { console.error('fatal', e); process.exit(1); });
 process.on('unhandledRejection', e => console.log('[unhandled]', (e as any)?.message || e));

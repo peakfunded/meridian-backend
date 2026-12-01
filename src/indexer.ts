@@ -742,6 +742,7 @@ export class Indexer extends EventEmitter {
     const from = Math.max(0, head - BACKFILL_BLOCKS);
     await this.rangeIngest(from, head, [[T.V4_SWAP, T.V4_MODLIQ, T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY, T.V4_INIT, T.ELEOS_LAUNCH, T.MONTRA_LAUNCH]]);
     this.processed = head;
+    await this.catchToHead(); // a slow cold backfill falls behind; catch up non-live before going live
     console.log(`[backfill] done; pools active=${[...this.pools.values()].filter(p => p.lastT).length}`);
     // holders for everything that can appear in pulse
     const cols = this.columns(); for (const c of [cols.new, cols.stretch, cols.migrated]) for (const p of c) this.queueHolders(p.base!, false, p.cB);
@@ -767,12 +768,23 @@ export class Indexer extends EventEmitter {
   }
   private isRegistry(l: Log) { const t = l.topics[0]; return t === T.V4_INIT || t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL || t === T.MONTRA_LAUNCH || t === T.ELEOS_LAUNCH; }
 
+  /** Bounded, non-live catch-up to the current head (no per-log live side effects, chunked memory). */
+  async catchToHead(maxLag = 300) {
+    for (let i = 0; i < 6; i++) {
+      const head = parseInt(await rpc<string>('eth_blockNumber'), 16); if (head > this.head) this.head = head;
+      if (head - this.processed <= maxLag) return;
+      const t = Date.now(); const from = this.processed + 1;
+      await this.rangeIngest(from, head, [LIVE_TOPICS.filter(t => t !== T.TRANSFER)]);
+      this.processed = head; console.log(`[catchup] ${head - from + 1} blocks to head in ${Date.now() - t}ms`);
+    }
+  }
+
   /** After restoring a snapshot: ingest the gap (registry + swaps) then go live. */
   async catchUp() {
     const head = parseInt(await rpc<string>('eth_blockNumber'), 16); this.head = head;
     if (head - this.processed > BACKFILL_BLOCKS) { console.log('[catchup] snapshot too old, full backfill'); this.processed = 0; return this.backfill(); }
     await this.rangeIngest(this.processed + 1, head, [LIVE_TOPICS.filter(t => t !== T.TRANSFER)]);
-    this.processed = head; this.ready = true;
+    this.processed = head; await this.catchToHead(); this.ready = true;
     const cols = this.columns(); for (const p of [...cols.new, ...cols.stretch, ...cols.migrated]) { this.queueHolders(p.base!, false, p.cB); this.resolveCreator(p).catch(() => {}); }
   }
 
@@ -822,6 +834,9 @@ export class Indexer extends EventEmitter {
     this.wsHold = true;
     try {
       const bn = parseInt(await rpc<string>('eth_blockNumber', [], 5000, { maxWaitMs: 0 }), 16); if (bn > this.head) this.head = bn;
+      if (bn - this.processed > 300) { // long outage: bounded non-live catch-up, then live for the tail
+        await this.enqueue(async () => { await this.rangeIngest(this.processed + 1, bn - 20, [LIVE_TOPICS.filter(t => t !== T.TRANSFER)]); this.processed = Math.max(this.processed, bn - 20); });
+      }
       const from = this.processed + 1;
       if (bn >= from) {
         const logs = await getLogsRange({ topics: [LIVE_TOPICS.filter(t => t !== T.TRANSFER)] }, from, bn);
