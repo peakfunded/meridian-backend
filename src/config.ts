@@ -11,7 +11,7 @@ export const RPC_WSS = (env.RPC_WS_URL || env.RPC_WSS || '').trim();
 export const WS_SUB_HEADS = env.WS_SUB_HEADS !== '0';
 export const WS_COALESCE_MS = num('WS_COALESCE_MS', 6);
 export const RECON_MS = num('RECON_MS', 60_000);
-export const TRANSFER_POLL_MS = num('TRANSFER_POLL_MS', 1000);
+export const TRANSFER_POLL_MS = num('TRANSFER_POLL_MS', 400);
 
 // ---- secret redaction: scrub the key / keyed URLs from anything we print ----
 const SECRETS = [env.CONDUIT_KEY, env.RPC_HTTP_URL, env.RPC_WS_URL].map(s => (s || '').trim()).filter(s => s.length >= 8)

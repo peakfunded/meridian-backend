@@ -12,7 +12,10 @@ export class ChainWS extends EventEmitter {
 
   start() {
     this.connect();
+    let tick = Date.now();
     setInterval(() => { // watchdog: chain makes ~10 blocks/s; silence means a dead socket
+      const now = Date.now(), loopLag = now - tick - 1000; tick = now;
+      if (loopLag > 500) { this.lastMsg = Math.max(this.lastMsg, now - 1000); return; } // our event loop stalled, not the socket
       if (this.ws && this.ws.readyState === WebSocket.OPEN && this.lastMsg && Date.now() - this.lastMsg > this.staleMs) this.drop('stale ' + (Date.now() - this.lastMsg) + 'ms');
       if (this.ws && this.ws.readyState === WebSocket.OPEN) try { this.ws.ping(); } catch {}
     }, 1000).unref();

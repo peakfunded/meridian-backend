@@ -49,6 +49,15 @@ Not covered: Ramses DLMM (Liquidity-Book style bins; separate event set).
 - **Migrated**: liquidity ≥ $10k, or MC ≥ $69k with liquidity ≥ $5k; newest crossing first, kept 7 days.
 A pool lives in exactly one column. All thresholds are env vars (`PULSE_*`).
 
+## Chain feed (Conduit)
+
+- **Primary: WSS push.** `RPC_WS_URL` (Conduit keyed) → `eth_subscribe logs` (pool creation, launches, swaps, Sync, ModifyLiquidity; one OR-topic filter) + `eth_subscribe newHeads` (head/lag, liveness). Logs are coalesced per block (≤6 ms) and ingested through one ordered queue, de-duplicated by (block, logIndex).
+- **Gap safety.** On every (re)subscribe the gap `processed+1 … head` is re-read over HTTP while new socket logs are held, so order is preserved. Every 60 s the last ~600 blocks are reconciled over HTTP (`feed.reconMissed` in `/health` counts anything the socket dropped).
+- **Fallback.** If the socket is silent for 3 s (event-loop stalls excluded) or closes, it is reconnected with backoff 250 ms → 15 s and the indexer switches to `eth_getLogs` polling (`POLL_MS`) until the socket is back.
+- **Holder Transfers + makers.** ERC-20 Transfers are not on the socket (they're ~60% of chain log volume); they are polled every 400 ms on the free public lane and also used to derive each trade's maker wallet (follow the base-token hops out of / into the pool) — ~96% of makers resolve without a per-trade RPC call; the rest fall back to `eth_getTransactionByHash`.
+- **HTTP lanes.** All HTTP goes to the free public endpoint first (token bucket `PUBLIC_RPS`=23, with priorities: live ingest > makers > background, background can't starve the live path). The keyed `RPC_HTTP_URL` is overflow only, capped by `KEYED_CU_PER_S` (default 25 CU/s ≈ 65M CU/30 d) plus a one-off `STARTUP_KEYED_CU` (3M) for a cold backfill. `/usage` reports metered CU and the monthly projection.
+- **Secrets.** `RPC_HTTP_URL` / `RPC_WS_URL` / `CONDUIT_KEY` come from env only (Render: `sync: false`; locally `secrets/conduit.env`, gitignored). They are never logged — console output is scrubbed of them.
+
 ## API
 REST (CORS `*`, gzip): `/health`, `/pulse`, `/token/:poolOrToken`, `/candles/:id?tf=1s|15s|1m|5m|15m|1h&unit=usd|native&mc=1&limit=&before=`,
 `/trades/:id?limit=`, `/holders/:id`, `/search?q=`, `/latency`, `/img/:token` (cached image proxy).

@@ -17,7 +17,7 @@ export class Persist {
       this.redis.on('error', e => { this.lastErr = e.message; });
     }
   }
-  status() { return { enabled: !!this.redis || !!FILE, backend: this.redis ? 'redis' : FILE ? 'file' : 'none', lastSave: this.lastSave, bytes: this.lastBytes, restoredFromBlock: this.restoredFrom, err: this.lastErr || null }; }
+  status() { return { enabled: !!this.redis || !!FILE, backend: this.redis ? 'redis' : FILE ? 'file' : 'none', lastSave: this.lastSave, bytes: this.lastBytes, level: this.level, restoredFromBlock: this.restoredFrom, err: this.lastErr || null }; }
 
   async load(): Promise<boolean> {
     let buf: Buffer | null = null;
@@ -45,7 +45,19 @@ export class Persist {
 
   async save() {
     if (!this.redis && !FILE) return;
-    const ix = this.ix; const cutoff = Math.floor(Date.now() / 1000) - 7 * 86400;
+    // progressively slimmer snapshots until it fits the 22MB budget (Render free Key Value = 25MB)
+    const levels = [{ days: 7, tr: 200, mk: 5000 }, { days: 3, tr: 120, mk: 2000 }, { days: 1.5, tr: 60, mk: 800 }, { days: 0.75, tr: 40, mk: 400 }];
+    // start at the last level that fit; retry one level richer every ~30 min
+    let start = this.levelIdx; if (++this.saves % 15 === 0 && start > 0) start--;
+    for (let i = start; i < levels.length; i++) { const L = levels[i]; const gz = await this.build(L); if (gz.length <= 22 * 1024 * 1024) { this.levelIdx = i; return this.write(gz, L); } this.lastErr = 'snapshot too large ' + gz.length + ' at level ' + JSON.stringify(L); }
+  }
+  private async write(gz: Buffer, L: any) {
+    if (this.redis) await this.redis.set(KEY, gz); else { fs.writeFileSync(FILE + '.tmp', gz); fs.renameSync(FILE + '.tmp', FILE); }
+    this.lastSave = Date.now(); this.lastBytes = gz.length; this.lastErr = ''; this.level = L;
+  }
+  level: any = null; private levelIdx = 0; private saves = 0;
+  private async build(L: { days: number; tr: number; mk: number }): Promise<Buffer> {
+    const ix = this.ix; const cutoff = Math.floor(Date.now() / 1000) - L.days * 86400;
     const pools: any[] = [];
     for (const p of ix.pools.values()) {
       const active = p.ready && (p.lastT > cutoff || p.cT > cutoff);
@@ -53,17 +65,14 @@ export class Persist {
       if (active) Object.assign(base, {
         ready: true, base: p.base, quote: p.quote, baseIs0: p.baseIs0, excluded: p.excluded, L: p.L, r0: p.r0, r1: p.r1, rr0: p.rr0, rr1: p.rr1, realOk: p.realOk,
         pq: p.pq, pu: p.pu, mc: p.mc, liq: p.liq, lastT: p.lastT, lastB: p.lastB, migAt: p.migAt,
-        mins: p.mins, trades: (p.trades || []).slice(-200), makers: p.makers ? [...p.makers].slice(-5000) : [], pos: p.pos ? [...p.pos.entries()].slice(-5000) : [], buys: p.buys, sells: p.sells,
+        mins: p.mins, trades: (p.trades || []).slice(-L.tr), makers: p.makers ? [...p.makers].slice(-L.mk) : [], pos: p.pos ? [...p.pos.entries()].slice(-L.mk) : [], buys: p.buys, sells: p.sells,
         candles: p.candles ? slimCandles(p.candles) : null,
       });
       pools.push(base);
     }
     const tokens = [...ix.tokens.values()];
     const body = JSON.stringify({ v: 1, processed: ix.processed, savedAt: Date.now(), quotes: [...ix.quoteUsd], montra: [...ix.montra], tokens, pools });
-    const gz = zlib.gzipSync(body, { level: 6 });
-    if (gz.length > 22 * 1024 * 1024) { this.lastErr = 'snapshot too large ' + gz.length; return; }
-    if (this.redis) await this.redis.set(KEY, gz); else { fs.writeFileSync(FILE + '.tmp', gz); fs.renameSync(FILE + '.tmp', FILE); }
-    this.lastSave = Date.now(); this.lastBytes = gz.length; this.lastErr = '';
+    return await new Promise<Buffer>((res, rej) => zlib.gzip(body, { level: 6 }, (e, b) => e ? rej(e) : res(b))); // threadpool: keeps the event loop free
   }
 
   start() {

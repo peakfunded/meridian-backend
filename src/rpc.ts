@@ -1,4 +1,13 @@
+import { AsyncLocalStorage } from 'async_hooks';
 import { RPC_HTTP, RPC_HTTP_KEYED, redact } from './config';
+
+/** request priority, carried through awaits: critical = live ingest path (new-pool metadata, gap fills),
+ *  live = trade makers, bg = enrichment/backfills. bg may only use the public bucket above a reserve,
+ *  so it can never starve the live path, and never overflows to the keyed (CU-metered) lane. */
+export type Prio = 'critical' | 'live' | 'bg';
+export const prio = new AsyncLocalStorage<Prio>();
+export const withPrio = <T>(p: Prio, fn: () => T): T => prio.run(p, fn);
+const RESERVE: Record<Prio, number> = { critical: 0, live: 3, bg: 6 };
 
 export interface Log {
   address: string; topics: string[]; data: string; blockNumber: string; transactionHash: string;
@@ -17,7 +26,7 @@ const CU: Record<string, number> = { eth_chainId: 0, net_version: 0, eth_blockNu
   eth_getTransactionByHash: 15, eth_getTransactionReceipt: 15, eth_getBlockByNumber: 15, eth_getBalance: 20, eth_getCode: 20,
   eth_call: 75, eth_getLogs: 75, eth_estimateGas: 100, eth_getBlockReceipts: 200 };
 export const cuOf = (m: string) => CU[m] ?? 10;
-const PUBLIC_RPS = Number(process.env.PUBLIC_RPS || 20);
+const PUBLIC_RPS = Number(process.env.PUBLIC_RPS || 23);
 const KEYED_CU_PER_S = Number(process.env.KEYED_CU_PER_S || 25); // 25 CU/s ~= 65M CU / 30 days
 const KEYED_BURST = KEYED_CU_PER_S * 600;
 type Ep = { url: string; keyed: boolean; fails: number; until: number; lat: number };
@@ -53,18 +62,19 @@ const sleepMs = (ms: number) => new Promise(r => setTimeout(r, ms));
 
 /** choose a lane for n items costing cu; waits for the public bucket unless keyed budget allows overflow. */
 async function lane(n: number, cu: number, preferKeyed: boolean, maxWaitMs: number): Promise<Ep> {
-  const t0 = Date.now();
+  const t0 = Date.now(); const pr: Prio = prio.getStore() || 'bg';
   for (;;) {
     refill(); const now = Date.now();
     const pub = pubEps.filter(e => e.until <= now);
     const st = rpcPhase.startup && rpcPhase.startupCu - rpcPhase.startupSpent >= cu;
-    const keyOk = keyEp && keyEp.until <= now && (st || bucket.cu >= cu);
+    const keyOk = keyEp && keyEp.until <= now && (st || (pr !== 'bg' && bucket.cu >= cu));
     const take = () => { if (st) rpcPhase.startupSpent += cu; else bucket.cu -= cu; return keyEp!; };
     if (preferKeyed && keyOk) return take();
-    if (pub.length && bucket.pub >= Math.min(n, PUBLIC_RPS)) { bucket.pub -= n; return pub[(rr++) % pub.length]; }
-    if (keyOk && (st || Date.now() - t0 >= maxWaitMs || !pub.length)) return take();
+    if (pub.length && bucket.pub - Math.min(n, PUBLIC_RPS) >= RESERVE[pr]) { bucket.pub -= n; return pub[(rr++) % pub.length]; }
+    const waited = Date.now() - t0;
+    if (keyOk && (st || pr === 'critical' || waited >= maxWaitMs || !pub.length)) return take();
     if (!pub.length && !keyEp) return pubEps[(rr++) % pubEps.length];
-    await sleepMs(Math.max(5, Math.ceil((n - bucket.pub) / PUBLIC_RPS * 1000)));
+    await sleepMs(Math.max(5, Math.ceil((n + RESERVE[pr] - bucket.pub) / PUBLIC_RPS * 1000)));
   }
 }
 let rr = 0;

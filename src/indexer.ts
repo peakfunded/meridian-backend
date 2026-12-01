@@ -4,7 +4,7 @@ import {
   BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE, ELEOS_LAUNCHER, RPC_WSS, WS_SUB_HEADS, WS_COALESCE_MS, RECON_MS, TRANSFER_POLL_MS,
 } from './config';
 import { ChainWS } from './chainws';
-import { rpcPhase, markLive } from './rpc';
+import { rpcPhase, markLive, withPrio } from './rpc';
 import { rpc, rpcBatch, getLogsRange, Log, word, u, sN, s256, addr, decodeString, SEL, balanceOfData, hex } from './rpc';
 import { CandleSet, Bar } from './candles';
 import { publicImageUrl, imageFromTokenUri, dexscreenerImages, geckoImages, fetchIpfs, ipfsCid, ImgCache, montraImage } from './media';
@@ -30,7 +30,7 @@ export interface Pool {
   rr0?: number; rr1?: number; realOk?: boolean; // v4 real reserves (raw), tracked from Initialize onwards
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
   mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
-  migAt?: number; seenMs?: number; pending?: Log[];
+  migAt?: number; seenMs?: number; pending?: Log[]; announce?: boolean;
 }
 
 interface Holders { hint: number; bal: Map<string, bigint>; state: 'queued' | 'loading' | 'ready' | 'failed'; buf: Log[]; count: number; top10: number | null; topAt: number; }
@@ -310,7 +310,8 @@ export class Indexer extends EventEmitter {
 
   // ---------------- log processing ----------------
   /** Process an ordered batch of logs. live=true emits realtime events. */
-  async processLogs(logs: Log[], live: boolean, seenAt?: number) {
+  tokPending = new Map<string, Log[]>();
+  async processLogs(logs: Log[], live: boolean, seenAt?: number, extra?: Pool[]) {
     const seen = seenAt || Date.now();
     // unknown v4 pools (created before our window): resolve their Initialize first
     const unknown = new Set<string>();
@@ -329,7 +330,7 @@ export class Indexer extends EventEmitter {
           else keep.push(l);
         }
         logs = keep;
-        if (fresh.length) this.resolveV4(fresh).then(async () => {
+        if (fresh.length) withPrio('critical', () => this.resolveV4(fresh)).then(async () => {
           for (const id of fresh) { const buf = this.v4Pending.get(id) || []; this.v4Pending.delete(id); if (buf.length && this.pools.has(id)) await this.processLogs(buf, true, seen); }
         }).catch(() => { for (const id of fresh) this.v4Pending.delete(id); });
       }
@@ -351,8 +352,37 @@ export class Indexer extends EventEmitter {
     const touched = new Set<Pool>();
     for (const l of logs) { const p = this.poolOf(l); if (p) touched.add(p); }
     for (const p of newPools) touched.add(p);
+    if (live) for (const p of newPools) p.announce = true;
     const needTok: string[] = [];
     for (const p of touched) if (!p.ready) needTok.push(p.t0, p.t1);
+    if (live) {
+      // never block the live queue on token metadata: park logs of pools whose tokens are still unknown,
+      // fetch metadata (critical lane) and replay them in order once it lands; everything else flows on.
+      const known = (a: string) => { const t = this.tokens.get(a); return !!t && (t.ok || (t.tries || 0) >= 4 || Date.now() - (t.supAt || 0) <= 5000); };
+      const park = new Set<string>();
+      for (const p of touched) if (!p.ready && (!known(p.t0) || !known(p.t1) || this.tokPending.has(p.id))) park.add(p.id);
+      for (const id of this.tokPending.keys()) park.add(id);
+      if (park.size) {
+        const keep: Log[] = []; const fresh: Pool[] = [];
+        for (const l of logs) {
+          const p = this.isRegistry(l) ? undefined : this.poolOf(l);
+          if (p && park.has(p.id)) { let b = this.tokPending.get(p.id); if (!b) { this.tokPending.set(p.id, b = []); fresh.push(p); } b.push(l); }
+          else keep.push(l);
+        }
+        for (const p of newPools) if (park.has(p.id) && !this.tokPending.has(p.id)) { this.tokPending.set(p.id, []); fresh.push(p); }
+        logs = keep;
+        for (const p of [...touched]) if (park.has(p.id)) touched.delete(p);
+        if (fresh.length) {
+          this.ensureTokens(fresh.flatMap(p => [p.t0, p.t1])).catch(() => {}).then(() => this.enqueue(async () => {
+            const replay: Log[] = []; const pools: Pool[] = [];
+            for (const p of fresh) { replay.push(...(this.tokPending.get(p.id) || [])); this.tokPending.delete(p.id); pools.push(p); }
+            replay.sort(cmpLog); await this.processLogs(replay, true, seen, pools);
+          }));
+        }
+        needTok.length = 0; for (const p of touched) if (!p.ready) needTok.push(p.t0, p.t1);
+      }
+    }
+    for (const p of extra || []) touched.add(p);
     if (needTok.length) await this.ensureTokens(needTok);
     for (const p of touched) this.prepare(p);
     // 3) state events in order
@@ -384,15 +414,21 @@ export class Indexer extends EventEmitter {
       }
     }
     if (live) {
-      for (const p of newPools) if (p.ready && !p.excluded) {
+      const announce = [...touched].filter(p => p.announce && p.ready);
+      for (const p of touched) if (p.announce && (p.ready || !this.tokPending.has(p.id))) delete p.announce;
+      for (const p of announce) if (!p.excluded) {
         const bt = this.tokens.get(p.base!); if (bt?.creator && !p.creator) p.creator = bt.creator;
-        if (bt && !bt.image && bt.tokenUri) this.resolveImage(bt.a, 900).then(() => this.emit('pool:new', p)); // brief wait so the first event has the image
+        if (bt && !bt.image && bt.tokenUri) withPrio('live', () => this.resolveImage(bt.a, 900)).then(() => this.emit('pool:new', p)); // brief wait so the first event has the image
         else this.emit('pool:new', p);
       }
       for (const s of swapsOut) { this.emit('swap', s.p, s.tr, s.bars); }
       // resolve makers (tx.from) for the trade tape & unique-trader counts
-      const mk = swapsOut.filter(s => !s.p.excluded); if (mk.length) this.resolveMakers(mk.map(s => ({ pool: s.p, tr: s.tr })), true).catch(() => {});
-      for (const p of newPools) if (p.ready && !p.excluded) { this.resolveCreator(p).catch(() => {}); this.queueHolders(p.base!, true, p.cB); }
+      const mk = swapsOut.filter(s => !s.p.excluded);
+      if (mk.length) {
+        const tx = this.groupTransfers(logs.filter(l => l.topics[0] === T.TRANSFER));
+        for (const s of mk) { if (!this.makerFromTransfers(s.p, s.tr, tx.get(s.tr.h))) this.waitMaker(s.p, s.tr); }
+      }
+      for (const p of announce) if (!p.excluded) withPrio('bg', () => { this.resolveCreator(p).catch(() => {}); this.queueHolders(p.base!, true, p.cB); });
     } else {
       for (const s of swapsOut) if (!s.p.excluded && s.p.cT > nowS() - 86400) this.makerQueue.push({ pool: s.p, tr: s.tr });
       for (const p of touched) if (p.ready && !p.creator) { const bt = this.tokens.get(p.base!); if (bt?.creator) p.creator = bt.creator; }
@@ -447,6 +483,44 @@ export class Indexer extends EventEmitter {
   }
 
   // ---------------- makers (tx.from) ----------------
+  // Makers without a per-trade RPC call: the swap's tx also moves the base token, and those Transfer logs are
+  // already fetched (holder poll). Buy = follow the tokens out of the pool to their last hop; sell = trace the
+  // tokens into the pool back to the first sender. Unmatched trades fall back to eth_getTransactionByHash.
+  private mkWait = new Map<string, { pool: Pool; tr: Trade; at: number }[]>();
+  makerStats = { transfers: 0, rpc: 0 };
+  private groupTransfers(logs: Log[]) { const m = new Map<string, Log[]>(); for (const l of logs) { let a = m.get(l.transactionHash); if (!a) m.set(l.transactionHash, a = []); a.push(l); } return m; }
+  private makerFromTransfers(p: Pool, tr: Trade, txl: Log[] | undefined): boolean {
+    if (!txl || !p.base) return false;
+    const holder = (p.kind === 'v4' ? p.src : p.id).toLowerCase();
+    const xs = txl.filter(l => l.address.toLowerCase() === p.base && l.topics.length >= 3).map(l => ({ li: parseInt(l.logIndex, 16), from: addr(l.topics[1]), to: addr(l.topics[2]) })).sort((a, b) => a.li - b.li);
+    let who: string | null = null;
+    if (tr.side === 'buy') {
+      let cur = xs.find(x => x.from === holder); if (!cur) return false; who = cur.to; let guard = 0;
+      for (let nx = xs.find(x => x.li > cur!.li && x.from === who); nx && guard++ < 6; nx = xs.find(x => x.li > cur!.li && x.from === who)) { cur = nx; who = nx.to; }
+    } else {
+      let cur = [...xs].reverse().find(x => x.to === holder); if (!cur) return false; who = cur.from; let guard = 0;
+      for (let pv = [...xs].reverse().find(x => x.li < cur!.li && x.to === who); pv && guard++ < 6; pv = [...xs].reverse().find(x => x.li < cur!.li && x.to === who)) { cur = pv; who = pv.from; }
+    }
+    if (!who || who === holder || DEAD.has(who)) return false;
+    tr.mk = who; p.makers!.add(who); this.applyPos(p, tr); this.makerStats.transfers++; this.emit('trade', p, tr); return true;
+  }
+  private waitMaker(p: Pool, tr: Trade) {
+    let a = this.mkWait.get(tr.h); if (!a) this.mkWait.set(tr.h, a = []); a.push({ pool: p, tr, at: Date.now() });
+    if (!this.mkTimer) this.mkTimer = setInterval(() => this.mkSweep(), 500);
+  }
+  private mkTimer: NodeJS.Timeout | null = null;
+  /** called with every polled Transfer batch */
+  private matchMakers(transfers: Log[]) {
+    if (!this.mkWait.size) return;
+    const tx = this.groupTransfers(transfers);
+    for (const [h, items] of tx) { const w = this.mkWait.get(h); if (!w) continue; this.mkWait.delete(h); for (const it of w) if (!this.makerFromTransfers(it.pool, it.tr, items)) this.mkFallback.push(it); }
+  }
+  private mkFallback: { pool: Pool; tr: Trade }[] = [];
+  private mkSweep() {
+    const now = Date.now(); const lim = this.cws?.up ? 3000 : 1000;
+    for (const [h, w] of this.mkWait) if (now - w[0].at > lim) { this.mkWait.delete(h); this.mkFallback.push(...w); }
+    if (this.mkFallback.length) { const b = this.mkFallback.splice(0, 50); this.makerStats.rpc += b.length; withPrio('live', () => this.resolveMakers(b, true)).catch(() => {}); }
+  }
   async resolveMakers(items: { pool: Pool; tr: Trade }[], live: boolean) {
     const hashes = [...new Set(items.map(i => i.tr.h))];
     const res = await rpcBatch(hashes.map(h => ['eth_getTransactionByHash', [h]] as [string, unknown[]]));
@@ -704,7 +778,7 @@ export class Indexer extends EventEmitter {
 
   // ---------------- live: Conduit WSS push (primary) + HTTP polling (fallback) ----------------
   private q: Promise<void> = Promise.resolve();
-  private enqueue(fn: () => Promise<void>) { this.q = this.q.then(fn).catch(e => console.log('[live] ingest error', e?.message || e)); return this.q; }
+  private enqueue(fn: () => Promise<void>) { this.q = this.q.then(() => withPrio('critical', fn)).catch(e => console.log('[live] ingest error', e?.message || e)); return this.q; }
   private seenLogs = new Map<number, Set<number>>(); private dedupeFloor = 0; private maxSeenB = 0;
   /** true the first time a (block, logIndex) is seen; logs at/below the floor count as already processed */
   private fresh(l: Log) {
@@ -740,7 +814,7 @@ export class Indexer extends EventEmitter {
       if (n > this.head) this.head = n; this.lat.lastBlockSeenMs = Date.now();
       const now = Date.now(); if (now - lastBlockEmit >= 250) { lastBlockEmit = now; this.lat.lastLagBlocks = this.head - this.processed; this.emit('block', this.processed, this.head); }
     });
-    ws.on('up', () => { this.gapFill().catch(e => console.log('[ws] gap fill error', e?.message)); });
+    ws.on('up', () => { withPrio('critical', () => this.gapFill()).catch(e => console.log('[ws] gap fill error', e?.message)); });
     ws.start();
   }
   /** after (re)subscribing: fetch blocks we may have missed over HTTP, while holding new WS logs so order is kept */
@@ -768,6 +842,7 @@ export class Indexer extends EventEmitter {
     const from = Math.max(this.tProcessed + 1, to - 2000);
     const logs = await getLogsRange({ topics: [T.TRANSFER] }, from, to);
     this.tProcessed = to; this.lat.transferPolls++;
+    this.matchMakers(logs);
     if (logs.length) { const at = Date.now(); await this.enqueue(() => this.ingestFresh(logs, at, false)); }
   }
   /** periodic safety net: re-read the last ~60s over HTTP and ingest anything the socket dropped */
@@ -789,12 +864,13 @@ export class Indexer extends EventEmitter {
       try {
         if (this.cws?.up && !this.wsHold) {
           this.lat.mode = 'wss';
-          if (this.holders.size && t0 - lastT >= TRANSFER_POLL_MS) { lastT = t0; await this.pollTransfers(); }
-          if (t0 - lastRecon >= RECON_MS) { lastRecon = t0; await this.reconcile(); }
+          if (t0 - lastT >= TRANSFER_POLL_MS) { lastT = t0; await withPrio('live', () => this.pollTransfers()); }
+          if (t0 - lastRecon >= RECON_MS) { lastRecon = t0; await withPrio('bg', () => this.reconcile()); }
           await sleep(50); continue;
         }
         if (this.cws?.up) { await sleep(20); continue; } // gap fill in progress
         this.lat.mode = 'http-poll';
+        await withPrio('critical', async () => {
         const lag = this.head - this.processed;
         let logs: Log[]; let bn: number;
         if (lag > 1500 || emptyStreak > 20) {
@@ -811,6 +887,7 @@ export class Indexer extends EventEmitter {
             this.processed = Math.max(this.processed, parseInt(logs[logs.length - 1].blockNumber, 16)); emptyStreak = 0;
           } else if (bn > this.processed + 3) emptyStreak++;
         }
+        });
         this.tProcessed = this.processed;
         this.lat.polls++; this.lat.pollMs = Date.now() - t0; this.lat.lastLagBlocks = this.head - this.processed;
         this.emit('block', this.processed, this.head);
