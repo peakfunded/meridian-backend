@@ -1,0 +1,225 @@
+import http from 'http';
+import zlib from 'zlib';
+import { WebSocketServer, WebSocket } from 'ws';
+import { Indexer, Pool, Trade } from './indexer';
+import { Bar } from './candles';
+import { PORT, TF, CHAIN_ID, EXPLORER, PULSE } from './config';
+import { rpcStats } from './rpc';
+import { Persist } from './persist';
+import { ipfsCid, fetchIpfs } from './media';
+
+const ix = new Indexer();
+const persist = new Persist(ix);
+const FLUSH_MS = 200;
+
+// ---------------- websocket hub ----------------
+interface Client { ws: WebSocket; subs: Set<string>; alive: boolean; }
+const clients = new Set<Client>();
+const subIndex = new Map<string, Set<Client>>();
+function sub(c: Client, ch: string) { if (c.subs.has(ch) || c.subs.size > 64) return false; c.subs.add(ch); let s = subIndex.get(ch); if (!s) subIndex.set(ch, s = new Set()); s.add(c); return true; }
+function unsub(c: Client, ch: string) { c.subs.delete(ch); subIndex.get(ch)?.delete(c); }
+function send(c: Client, msg: string) {
+  if (c.ws.readyState !== WebSocket.OPEN) return;
+  if (c.ws.bufferedAmount > 8 * 1024 * 1024) { c.ws.terminate(); return; } // slow consumer
+  c.ws.send(msg);
+}
+function pub(ch: string, obj: any) { const s = subIndex.get(ch); if (!s || !s.size) return; const m = JSON.stringify(obj); for (const c of s) send(c, m); }
+
+const barObj = (b: Bar, mult = 1) => ({ time: b[0], open: b[1] * mult, high: b[2] * mult, low: b[3] * mult, close: b[4] * mult, volume: b[5] });
+const tradeObj = (p: Pool, t: Trade) => ({ id: p.id, time: t.t, block: t.b, tx: t.h, side: t.side, quoteAmt: t.qa, baseAmt: t.ba, usd: t.usd, price: t.p, priceQ: t.pq, maker: t.mk, mc: t.p * (ix.tokens.get(p.base!)?.supply || 0) });
+
+// pulse diff state
+type Row = ReturnType<Indexer['row']>;
+const COLS = ['new', 'stretch', 'migrated'] as const;
+let lastCols: Record<string, string[]> = { new: [], stretch: [], migrated: [] };
+const lastRows = new Map<string, Row>();
+let snapshot: Record<string, Row[]> = { new: [], stretch: [], migrated: [] };
+
+function computePulse() {
+  const cols = ix.columns(); const out: Record<string, Row[]> = {};
+  for (const k of COLS) out[k] = (cols as any)[k].map((p: Pool) => ix.row(p));
+  return out;
+}
+
+function flushPulse() {
+  if (!ix.ready) return;
+  const next = computePulse(); snapshot = next;
+  const listeners = subIndex.get('pulse')?.size || 0;
+  const msgs: any[] = []; const upd: any[] = []; const live = new Set<string>();
+  for (const k of COLS) {
+    const prevIds = new Set(lastCols[k]); const ids = next[k].map(r => r.id);
+    const idsSet = new Set(ids);
+    for (const id of lastCols[k]) if (!idsSet.has(id)) msgs.push({ t: 'pulse:rm', col: k, id });
+    next[k].forEach((r, i) => {
+      live.add(r.id);
+      if (!prevIds.has(r.id)) { msgs.push({ t: 'pulse:add', col: k, idx: i, row: r }); lastRows.set(r.id, r); return; }
+      const old = lastRows.get(r.id); const d: any = { id: r.id }; let n = 0;
+      for (const key of Object.keys(r) as (keyof Row)[]) if (!old || old[key] !== r[key]) { d[key] = r[key]; n++; }
+      if (n) { upd.push(d); lastRows.set(r.id, r); }
+    });
+    lastCols[k] = ids;
+  }
+  for (const id of [...lastRows.keys()]) if (!live.has(id)) lastRows.delete(id);
+  if (!listeners) return;
+  const now = Date.now();
+  for (const m of msgs) pub('pulse', { ...m, st: now });
+  if (upd.length) pub('pulse', { t: 'pulse:upd', rows: upd, st: now });
+}
+
+ix.on('pool:new', (p: Pool) => {
+  // instant path: push the new pair before the periodic diff
+  if (!ix.ready) return;
+  const r = ix.row(p); if (!r.price) return;
+  if (lastCols.new.includes(p.id)) return;
+  lastCols.new.unshift(p.id); lastRows.set(p.id, r);
+  pub('pulse', { t: 'pulse:add', col: 'new', idx: 0, row: r, seen: p.seenMs, st: Date.now() });
+  stats.newPools.push({ id: p.id, block: p.cB, seen: p.seenMs || 0, ts: p.cT });
+  if (stats.newPools.length > 50) stats.newPools.shift();
+});
+ix.on('swap', (p: Pool, tr: Trade, bars: Record<string, { usd: Bar; nat: Bar }>) => {
+  const ch = 'token:' + p.id; const st = Date.now();
+  if (subIndex.get(ch)?.size) {
+    const tok = ix.tokens.get(p.base!);
+    pub(ch, { t: 'tick', id: p.id, price: p.pu, priceQ: p.pq, mc: p.mc, liq: p.liq, block: tr.b, time: tr.t, side: tr.side, usd: tr.usd, supply: tok?.supply, seen: tr.seen, st });
+  }
+  for (const tf of Object.keys(TF)) for (const unit of ['usd', 'native'] as const) {
+    const c = `candles:${p.id}:${tf}:${unit}`; const s = subIndex.get(c); if (!s?.size) continue;
+    const b = unit === 'usd' ? bars[tf].usd : bars[tf].nat;
+    pub(c, { t: 'candle', id: p.id, tf, unit, bar: barObj(b), seen: tr.seen, st });
+  }
+});
+ix.on('trade', (p: Pool, tr: Trade) => { pub('token:' + p.id, { t: 'trade', trade: tradeObj(p, tr), seen: tr.seen, st: Date.now() }); });
+let lastBlockPub = 0;
+ix.on('block', (n: number, head: number) => {
+  const now = Date.now(); if (now - lastBlockPub < 500) return; lastBlockPub = now;
+  pub('blocks', { t: 'block', block: n, head, hype: ix.hypeUsd(), st: now });
+});
+
+const stats = { newPools: [] as { id: string; block: number; seen: number; ts: number }[] };
+
+// ---------------- REST ----------------
+function json(req: http.IncomingMessage, res: http.ServerResponse, code: number, obj: any, cache = 'no-store') {
+  const body = Buffer.from(JSON.stringify(obj));
+  const h: Record<string, string> = { 'content-type': 'application/json', 'cache-control': cache, ...cors };
+  if (body.length > 2048 && /gzip/.test(String(req.headers['accept-encoding'] || ''))) {
+    h['content-encoding'] = 'gzip'; res.writeHead(code, h); res.end(zlib.gzipSync(body, { level: 4 }));
+  } else { res.writeHead(code, h); res.end(body); }
+}
+const cors = { 'access-control-allow-origin': '*', 'access-control-allow-methods': 'GET,OPTIONS', 'access-control-allow-headers': 'content-type' };
+
+const server = http.createServer((req, res) => {
+  if (req.method === 'OPTIONS') { res.writeHead(204, cors); return res.end(); }
+  const url = new URL(req.url || '/', 'http://x'); const parts = url.pathname.split('/').filter(Boolean);
+  try {
+    if (!parts.length || parts[0] === 'health') {
+      return json(req, res, 200, {
+        ok: true, ready: ix.ready, chainId: CHAIN_ID, block: ix.processed, head: ix.head, lagBlocks: ix.head - ix.processed,
+        hypeUsd: ix.hypeUsd(), quotes: Object.fromEntries(ix.quoteUsd), pools: ix.pools.size, tokens: ix.tokens.size,
+        clients: clients.size, uptimeSec: Math.round((Date.now() - ix.startedAt) / 1000), pollMs: ix.lat.pollMs, polls: ix.lat.polls,
+        rpc: { calls: rpcStats.calls, errors: rpcStats.errors, lastLatencyMs: rpcStats.lastLatencyMs }, persist: persist.status(),
+        mem: Math.round(process.memoryUsage().rss / 1e6) + 'MB', heap: Math.round(process.memoryUsage().heapUsed / 1e6) + 'MB',
+      });
+    }
+    if (parts[0] === 'pulse') return json(req, res, 200, { ready: ix.ready, block: ix.processed, hypeUsd: ix.hypeUsd(), rules: PULSE, ...snapshot }, 'public, max-age=1');
+    if (parts[0] === 'latency') return json(req, res, 200, { recentNewPools: stats.newPools.slice(-20), pollMs: ix.lat.pollMs, lagBlocks: ix.head - ix.processed, rpcLatencyMs: rpcStats.lastLatencyMs, serverNow: Date.now() });
+    const id = parts[1];
+    if (parts[0] === 'img' && id) {
+      const a = id.toLowerCase(); const t = ix.tokens.get(a);
+      const hit = ix.imgCache.get(a);
+      if (hit) { res.writeHead(200, { 'content-type': hit.type, 'cache-control': 'public, max-age=86400, immutable', ...cors }); return res.end(hit.body); }
+      if (!t?.image) { res.writeHead(404, cors); return res.end(); }
+      const cid = ipfsCid(t.imageUri || t.image);
+      if (!cid) { res.writeHead(302, { location: t.image, ...cors }); return res.end(); }
+      fetchIpfs(cid).then(r => {
+        if (r && /^image\//.test(r.type)) { ix.imgCache.set(a, r); res.writeHead(200, { 'content-type': r.type, 'cache-control': 'public, max-age=86400, immutable', ...cors }); res.end(r.body); }
+        else { res.writeHead(302, { location: t.image!, ...cors }); res.end(); }
+      }).catch(() => { res.writeHead(502, cors); res.end(); });
+      return;
+    }
+    if (['token', 'candles', 'trades', 'holders'].includes(parts[0])) {
+      const p = id && ix.findPool(id);
+      if (!p || !p.ready) return json(req, res, 404, { error: 'unknown pool or token', id });
+      if (parts[0] === 'token') {
+        const tok = ix.tokens.get(p.base!);
+        return json(req, res, 200, { ...ix.row(p), pool: { id: p.id, kind: p.kind, dex: p.dex, launchpad: p.lp, manager: p.src, hooks: p.hooks, token0: p.t0, token1: p.t1, fee: p.fee, tickSpacing: p.ts }, explorer: `${EXPLORER}/address/${tok?.a}`, holdersTop: ix.topHolders(p, 20) });
+      }
+      if (parts[0] === 'candles') {
+        const tf = url.searchParams.get('tf') || '1m'; if (!TF[tf]) return json(req, res, 400, { error: 'tf must be one of ' + Object.keys(TF).join(',') });
+        const unit = url.searchParams.get('unit') === 'native' ? 'native' : 'usd';
+        const limit = Math.min(5000, Number(url.searchParams.get('limit') || 1000));
+        const before = Number(url.searchParams.get('before') || 0) || undefined;
+        const mc = url.searchParams.get('mc') === '1' ? (ix.tokens.get(p.base!)?.supply || 1) : 1;
+        const bars = p.candles!.get(tf, unit, limit, before).map(b => barObj(b, mc));
+        return json(req, res, 200, { id: p.id, tf, unit, mc: mc !== 1, initialPrice: unit === 'usd' ? p.candles!.lastUsd || p.pu : p.candles!.lastNat || p.pq, candles: bars });
+      }
+      if (parts[0] === 'trades') {
+        const limit = Math.min(400, Number(url.searchParams.get('limit') || 100));
+        return json(req, res, 200, { id: p.id, trades: p.trades!.slice(-limit).reverse().map(t => tradeObj(p, t)) });
+      }
+      if (parts[0] === 'holders') return json(req, res, 200, { id: p.id, ...ix.holderInfo(p), top: ix.topHolders(p, 50) });
+    }
+    if (parts[0] === 'search') {
+      const q = (url.searchParams.get('q') || '').toLowerCase(); if (q.length < 2) return json(req, res, 200, { results: [] });
+      const out: Row[] = [];
+      for (const p of ix.pools.values()) {
+        if (!p.ready || p.excluded || !p.pq) continue; const t = ix.tokens.get(p.base!)!;
+        if (p.id === q || t.a === q || (t.symbol || '').toLowerCase().includes(q) || (t.name || '').toLowerCase().includes(q)) out.push(ix.row(p));
+        if (out.length > 200) break;
+      }
+      out.sort((a, b) => b.liq - a.liq); return json(req, res, 200, { results: out.slice(0, 25) });
+    }
+    json(req, res, 404, { error: 'not found', routes: ['/health', '/pulse', '/token/:id', '/candles/:id?tf=1s|15s|1m|5m|15m|1h&unit=usd|native&mc=1', '/trades/:id', '/holders/:id', '/search?q=', '/latency', '/img/:token', 'ws: /ws'] });
+  } catch (e: any) { json(req, res, 500, { error: e.message }); }
+});
+
+const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
+server.on('upgrade', (req, sock, head) => {
+  if (!(req.url || '').startsWith('/ws')) { sock.destroy(); return; }
+  wss.handleUpgrade(req, sock, head, ws => wss.emit('connection', ws, req));
+});
+wss.on('connection', (ws: WebSocket) => {
+  const c: Client = { ws, subs: new Set(), alive: true }; clients.add(c);
+  ws.on('pong', () => { c.alive = true; });
+  ws.on('close', () => { for (const s of c.subs) subIndex.get(s)?.delete(c); clients.delete(c); });
+  ws.on('error', () => {});
+  send(c, JSON.stringify({ t: 'hello', chainId: CHAIN_ID, block: ix.processed, hype: ix.hypeUsd(), ready: ix.ready, now: Date.now(), tfs: Object.keys(TF) }));
+  ws.on('message', raw => {
+    let m: any; try { m = JSON.parse(String(raw)); } catch { return; }
+    if (m.op === 'ping') return send(c, JSON.stringify({ t: 'pong', id: m.id, now: Date.now() }));
+    const chans: string[] = Array.isArray(m.ch) ? m.ch : m.ch ? [m.ch] : [];
+    for (let ch of chans) {
+      ch = String(ch).toLowerCase();
+      if (m.op === 'unsub') { unsub(c, ch); continue; }
+      if (m.op !== 'sub') continue;
+      if (!/^(pulse|blocks|token:0x[0-9a-f]{40,64}|candles:0x[0-9a-f]{40,64}:(1s|15s|1m|5m|15m|1h):(usd|native))$/.test(ch)) { send(c, JSON.stringify({ t: 'error', ch, error: 'bad channel' })); continue; }
+      // resolve token addresses to their main pool
+      const pm = ch.match(/^(token|candles):(0x[0-9a-f]+)(.*)$/);
+      if (pm) { const p = ix.findPool(pm[2]); if (!p) { send(c, JSON.stringify({ t: 'error', ch, error: 'unknown pool' })); continue; } ch = `${pm[1]}:${p.id}${pm[3]}`; }
+      if (!sub(c, ch)) continue;
+      if (ch === 'pulse') send(c, JSON.stringify({ t: 'pulse:snap', ready: ix.ready, block: ix.processed, hype: ix.hypeUsd(), ...snapshot, st: Date.now() }));
+      else if (ch.startsWith('token:')) {
+        const p = ix.pools.get(ch.slice(6))!;
+        send(c, JSON.stringify({ t: 'token:snap', ch, row: p.ready ? ix.row(p) : null, trades: (p.trades || []).slice(-100).reverse().map(t => tradeObj(p, t)) }));
+      } else if (ch.startsWith('candles:')) {
+        const [, id, tf, unit] = ch.split(':'); const p = ix.pools.get(id)!;
+        send(c, JSON.stringify({ t: 'candles:snap', ch, id, tf, unit, candles: p.ready ? p.candles!.get(tf, unit as any, 1500).map(b => barObj(b)) : [] }));
+      }
+    }
+  });
+});
+setInterval(() => { for (const c of clients) { if (!c.alive) { c.ws.terminate(); continue; } c.alive = false; try { c.ws.ping(); } catch {} } }, 20000);
+setInterval(flushPulse, FLUSH_MS);
+
+server.listen(PORT, () => console.log(`[http] listening on :${PORT}`));
+
+(async () => {
+  const restored = await persist.load().catch(e => { console.log('[persist] load failed', e.message); return false; });
+  if (!restored) await ix.backfill();
+  else await ix.catchUp();
+  flushPulse();
+  ix.live();
+  ix.makerWorker(); ix.holderWorker(); ix.refreshSupplies();
+  ix.imageWorker(() => [...new Set(Object.values(snapshot).flat().map(r => r.token))]);
+  persist.start();
+})().catch(e => { console.error('fatal', e); process.exit(1); });
+process.on('unhandledRejection', e => console.log('[unhandled]', (e as any)?.message || e));

@@ -1,0 +1,673 @@
+import { EventEmitter } from 'events';
+import {
+  T, V4_MANAGERS, V4_HOOKS, FACTORIES, Kind, LIVE_TOPICS, NATIVE, QUOTES, STABLES, HYPE_LIKE, MONTRA_LAUNCHER,
+  BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE,
+} from './config';
+import { rpc, rpcBatch, getLogsRange, Log, word, u, sN, s256, addr, decodeString, SEL, balanceOfData, hex } from './rpc';
+import { CandleSet, Bar } from './candles';
+import { publicImageUrl, imageFromTokenUri, dexscreenerImages, geckoImages, fetchIpfs, ipfsCid, ImgCache } from './media';
+
+const Q96 = 2 ** 96;
+const PUBLIC_BASE = (process.env.PUBLIC_URL || '').replace(/\/$/, '');
+const DEAD = new Set([NATIVE, '0x000000000000000000000000000000000000dead']);
+const nowS = () => Math.floor(Date.now() / 1000);
+
+export interface Token { a: string; name: string | null; symbol: string | null; dec: number; supply: number; ok: boolean; supAt?: number; tries?: number;
+  image: string | null; imageUri: string | null; tokenUri: string | null; creator: string | null; imgSrc?: string; imgTried?: number; socials?: any; }
+export interface Trade { t: number; b: number; li: number; h: string; side: 'buy' | 'sell'; qa: number; ba: number; usd: number; p: number; pq: number; mk: string | null; seen: number; }
+interface Minute { m: number; vol: number; b: number; s: number; bv: number; sv: number; }
+
+export interface Pool {
+  id: string; kind: Kind; dex: string; lp: string | null; src: string; // src = PoolManager or factory
+  t0: string; t1: string; fee: number; ts: number; hooks: string | null;
+  cB: number; cT: number; // created block / timestamp(sec)
+  creator: string | null; creatorTried?: boolean;
+  base?: string; quote?: string; baseIs0?: boolean; ready?: boolean; excluded?: boolean;
+  sqrtP?: number; L?: number; r0?: number; r1?: number; // raw state
+  pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
+  mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; buys?: number; sells?: number;
+  migAt?: number; seenMs?: number; pending?: Log[];
+}
+
+interface Holders { hint: number; bal: Map<string, bigint>; state: 'queued' | 'loading' | 'ready' | 'failed'; buf: Log[]; count: number; top10: number | null; topAt: number; }
+
+export class Indexer extends EventEmitter {
+  pools = new Map<string, Pool>();
+  tokens = new Map<string, Token>();
+  montra = new Map<string, { token: string; creator: string }>(); // poolId -> launch
+  holders = new Map<string, Holders>();
+  quoteUsd = new Map<string, number>([[STABLES.values().next().value as string, 1]]);
+  anchor = new Map<string, Map<string, { usd: number; w: number; t: number }>>();
+  head = 0; processed = 0; ready = false; startedAt = Date.now();
+  lat = { pollMs: 0, lastLagBlocks: 0, polls: 0, logs: 0, lastBlockSeenMs: 0, samples: [] as number[] };
+  private tokenWait = new Map<string, Promise<void>>();
+  private makerQueue: { pool: Pool; tr: Trade }[] = [];
+  private holderQueue: string[] = [];
+
+  constructor() { super(); for (const s of STABLES) this.quoteUsd.set(s, 1); this.setMaxListeners(0); }
+
+  hypeUsd() { return this.quoteUsd.get(NATIVE) || this.quoteUsd.get(WHYPE) || 0; }
+
+  // ---------------- registry ----------------
+  private regV4(l: Log): Pool | null {
+    const pm = l.address.toLowerCase();
+    if (!V4_MANAGERS[pm]) return null;
+    const id = l.topics[1].toLowerCase();
+    if (this.pools.has(id)) return this.pools.get(id)!;
+    const hooks = addr(word(l.data, 2));
+    const p: Pool = {
+      id, kind: 'v4', dex: V4_MANAGERS[pm], lp: V4_HOOKS[hooks] || null, src: pm,
+      t0: addr(l.topics[2]), t1: addr(l.topics[3]), fee: Number(u(word(l.data, 0))), ts: Number(sN(word(l.data, 1), 24)), hooks,
+      cB: parseInt(l.blockNumber, 16), cT: parseInt(l.blockTimestamp || '0', 16), creator: null,
+      sqrtP: Number(u(word(l.data, 3))), L: 0, pq: 0, pu: 0, mc: 0, liq: 0, lastT: 0, lastB: 0,
+    };
+    const m = this.montra.get(id); if (m) { p.creator = m.creator; p.lp = 'Montra'; }
+    this.pools.set(id, p); return p;
+  }
+  private regFactory(l: Log): Pool | null {
+    const f = l.address.toLowerCase(); const fx = FACTORIES[f]; if (!fx) return null;
+    const [dex, kind] = fx; const t0 = addr(l.topics[1]), t1 = addr(l.topics[2]);
+    let id: string, fee = 0, ts = 0;
+    const tp = l.topics[0];
+    if (tp === T.V3_POOL) { fee = Number(u(l.topics[3])); ts = Number(sN(word(l.data, 0), 24)); id = addr(word(l.data, 1)); }
+    else if (tp === T.AERO_CL_POOL) { ts = Number(sN(l.topics[3], 24)); id = addr(word(l.data, 0)); }
+    else if (tp === T.V2_PAIR) { id = addr(word(l.data, 0)); fee = 3000; }
+    else { id = addr(word(l.data, 0)); fee = 0; } // solidly / velo: (stable indexed) pair, uint
+    if (this.pools.has(id)) return this.pools.get(id)!;
+    const p: Pool = { id, kind: kind === 'solidly' ? 'solidly' : kind, dex, lp: null, src: f, t0, t1, fee, ts, hooks: null,
+      cB: parseInt(l.blockNumber, 16), cT: parseInt(l.blockTimestamp || '0', 16), creator: null, pq: 0, pu: 0, mc: 0, liq: 0, lastT: 0, lastB: 0 };
+    this.pools.set(id, p); return p;
+  }
+  private regMontra(l: Log) {
+    if (l.address.toLowerCase() !== MONTRA_LAUNCHER) return;
+    const token = addr(l.topics[1]), creator = addr(l.topics[2]), pid = l.topics[3].toLowerCase();
+    this.montra.set(pid, { token, creator });
+    const p = this.pools.get(pid); if (p) { p.creator = creator; p.lp = 'Montra'; }
+  }
+
+  /** Full-history scan of pool-creation events from whitelisted PoolManagers/factories. */
+  async scanRegistry(to: number) {
+    const t0 = Date.now();
+    const step = 1_000_000; const jobs: Promise<void>[] = [];
+    const ranges: [number, number][] = [];
+    for (let s = 0; s <= to; s += step) ranges.push([s, Math.min(to, s + step - 1)]);
+    const fetchAll = async (filter: any) => {
+      const out: Log[] = []; let i = 0;
+      await Promise.all(Array.from({ length: 6 }, async () => { while (i < ranges.length) { const [a, b] = ranges[i++]; out.push(...await getLogsRange(filter, a, b)); } }));
+      return out.sort(cmpLog);
+    };
+    const fac = await fetchAll({ address: Object.keys(FACTORIES), topics: [[T.V3_POOL, T.AERO_CL_POOL, T.V2_PAIR, T.SOLIDLY_PAIR, T.VELO_POOL]] });
+    for (const l of fac) this.regFactory(l);
+    const m: Log[] = [], v4: Log[] = []; void jobs;
+    console.log(`[registry] montra=${m.length} v4=${v4.length} v2/v3=${fac.length} pools=${this.pools.size} in ${Date.now() - t0}ms`);
+  }
+
+  private v4Missing = new Set<string>();
+  private v4Pending = new Map<string, Log[]>();
+  /** Look up Initialize events for v4 pool ids we have not seen (pools older than our window). */
+  async resolveV4(ids: string[]) {
+    ids = [...new Set(ids)].filter(id => !this.pools.has(id) && !this.v4Missing.has(id));
+    const chunks: string[][] = []; for (let i = 0; i < ids.length; i += 80) chunks.push(ids.slice(i, i + 80));
+    let ci = 0;
+    await Promise.all(Array.from({ length: Math.min(4, chunks.length) }, async () => {
+      while (ci < chunks.length) {
+        const chunk = chunks[ci++]; let logs: Log[] = [];
+        try { logs = await rpc<Log[]>('eth_getLogs', [{ fromBlock: '0x0', toBlock: 'latest', address: Object.keys(V4_MANAGERS), topics: [T.V4_INIT, chunk] }], 20000); }
+        catch { try { logs = await getLogsRange({ address: Object.keys(V4_MANAGERS), topics: [T.V4_INIT, chunk] }, 0, this.head || parseInt(await rpc<string>('eth_blockNumber'), 16)); } catch { continue; } }
+        for (const l of logs) this.regV4(l);
+        for (const id of chunk) if (!this.pools.has(id)) this.v4Missing.add(id);
+      }
+    }));
+  }
+
+  // ---------------- tokens ----------------
+  async ensureTokens(addrs: string[]) {
+    const now = Date.now();
+    const stale = (t: Token | undefined) => !t || (!t.ok && (t.tries || 0) < 4 && now - (t.supAt || 0) > 5000);
+    const need = [...new Set(addrs)].filter(a => stale(this.tokens.get(a)) && !this.tokenWait.has(a));
+    if (need.length) {
+      const job = (async () => {
+        const rest = need.filter(a => a !== NATIVE);
+        for (const a of need) if (a === NATIVE) this.tokens.set(a, { a, name: 'Hyperliquid', symbol: 'HYPE', dec: 18, supply: 0, ok: true, image: null, imageUri: null, tokenUri: null, creator: null });
+        const sels = [SEL.name, SEL.symbol, SEL.decimals, SEL.totalSupply, SEL.logo, SEL.tokenURI, SEL.creator];
+        const calls: [string, unknown[]][] = [];
+        for (const a of rest) for (const s of sels) calls.push(['eth_call', [{ to: a, data: s }, 'latest']]);
+        let res: any[] = [];
+        try { res = await rpcBatch(calls, 8000, 7, 16); } catch { res = []; }
+        rest.forEach((a, k) => {
+          const [n, s, d, ts, logo, turi, cr] = res.slice(k * 7, k * 7 + 7);
+          const prev = this.tokens.get(a);
+          const dec0 = d && d !== '0x' ? Number(u(d.slice(2, 66))) : NaN;
+          const dec = isFinite(dec0) && dec0 <= 36 ? dec0 : prev?.dec ?? 18;
+          const logoUri = decodeString(logo); const tokenUri = decodeString(turi);
+          const tok: Token = {
+            a, name: decodeString(n) ?? prev?.name ?? null, symbol: decodeString(s) ?? prev?.symbol ?? null, dec,
+            supply: ts && ts !== '0x' ? Number(u(ts.slice(2, 66))) / 10 ** dec : prev?.supply || 0,
+            ok: !!(s && n && d && ts), supAt: Date.now(), tries: (prev?.tries || 0) + 1,
+            imageUri: logoUri || prev?.imageUri || null, tokenUri: tokenUri || prev?.tokenUri || null,
+            image: publicImageUrl(logoUri) || prev?.image || null, imgSrc: logoUri ? 'onchain:logo' : prev?.imgSrc,
+            creator: cr && cr.length >= 66 && /^0x0{24}/.test(cr) && !/^0x0+$/.test(cr) ? addr(cr) : prev?.creator || null,
+          };
+          this.tokens.set(a, tok);
+          if (tok.image) this.warmImage(tok);
+        });
+      })();
+      for (const a of need) this.tokenWait.set(a, job);
+      try { await job; } finally { for (const a of need) this.tokenWait.delete(a); }
+    }
+    await Promise.all(addrs.map(a => this.tokenWait.get(a)).filter(Boolean));
+  }
+
+  // ---------------- images ----------------
+  imgCache = new ImgCache();
+  private warmImage(t: Token) {
+    const cid = ipfsCid(t.imageUri || t.image || ''); if (!cid || this.imgCache.get(t.a)) return;
+    fetchIpfs(cid).then(r => { if (r && /^image\//.test(r.type)) this.imgCache.set(t.a, r); }).catch(() => {});
+  }
+  /** Resolve an image for a token (tokenURI JSON fallback). Resolves within capMs (may finish later). */
+  async resolveImage(a: string, capMs = 1000): Promise<void> {
+    const t = this.tokens.get(a); if (!t || t.image || !t.tokenUri || (t.imgTried || 0) >= 2) return;
+    t.imgTried = (t.imgTried || 0) + 1;
+    const job = imageFromTokenUri(t.tokenUri).then(img => { if (img && !t.image) { t.imageUri = img; t.image = publicImageUrl(img); t.imgSrc = 'onchain:tokenURI'; this.warmImage(t); } });
+    await Promise.race([job, sleep(capMs)]);
+  }
+  /** Enrich visible tokens lacking images from DexScreener, then GeckoTerminal. */
+  async imageWorker(visible: () => string[]) {
+    const tried = new Map<string, number>();
+    for (;;) {
+      await sleep(15000);
+      try {
+        const need = visible().filter(a => { const t = this.tokens.get(a); return t && !t.image && Date.now() - (tried.get(a) || 0) > 120_000; }).slice(0, 60);
+        if (!need.length) continue; for (const a of need) tried.set(a, Date.now());
+        for (const a of need) await this.resolveImage(a, 3000);
+        const left = need.filter(a => !this.tokens.get(a)!.image);
+        const ds = await dexscreenerImages(left);
+        for (const [a, v] of ds) { const t = this.tokens.get(a); if (t) { t.socials = v.socials; if (v.image && !t.image) { t.image = v.image; t.imgSrc = 'dexscreener'; } } }
+        const left2 = left.filter(a => !this.tokens.get(a)!.image);
+        if (left2.length) { const gk = await geckoImages(left2); for (const [a, img] of gk) { const t = this.tokens.get(a); if (t && !t.image) { t.image = img; t.imgSrc = 'geckoterminal'; } } }
+      } catch (e: any) { console.log('[images]', e.message); }
+    }
+  }
+
+  /** Resolve base/quote orientation once token metadata is known. */
+  private prepare(p: Pool): boolean {
+    if (p.ready) return true;
+    const a = this.tokens.get(p.t0), b = this.tokens.get(p.t1);
+    if (!a || !b) return false;
+    const qa = QUOTES.indexOf(p.t0), qb = QUOTES.indexOf(p.t1);
+    let baseIs0: boolean;
+    if (qa < 0 && qb < 0) baseIs0 = true; // neither is a known quote — treat token1 as quote
+    else if (qa < 0) baseIs0 = true; else if (qb < 0) baseIs0 = false; else baseIs0 = qa > qb;
+    p.baseIs0 = baseIs0; p.base = baseIs0 ? p.t0 : p.t1; p.quote = baseIs0 ? p.t1 : p.t0;
+    p.excluded = (qa >= 0 && qb >= 0) || (qa < 0 && qb < 0); // quote/quote anchors & exotic pairs are not shown in Pulse
+    p.mins = []; p.candles = new CandleSet(); p.trades = []; p.makers = new Set(); p.buys = 0; p.sells = 0;
+    p.ready = true;
+    if (p.sqrtP && p.cT > nowS() - BACKFILL_BLOCKS / 10) { const pq = this.priceFromSqrt(p, p.sqrtP); if (pq > 0) { p.pq = pq; p.pu = pq * (this.quoteUsd.get(p.quote) || 0); this.mark(p); p.candles.seed(p.pu, p.pq); } }
+    return true;
+  }
+
+  private priceFromSqrt(p: Pool, sqrtP: number): number {
+    const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
+    const r = sqrtP / Q96; const p1per0 = r * r * 10 ** (d0 - d1);
+    if (!isFinite(p1per0) || p1per0 <= 0) return 0;
+    return p.baseIs0 ? p1per0 : 1 / p1per0;
+  }
+
+  private mark(p: Pool) { // MC & liquidity
+    const bt = this.tokens.get(p.base!)!; const qu = this.quoteUsd.get(p.quote!) || 0;
+    p.mc = bt.supply * p.pu;
+    const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
+    let quoteReserve = 0; // human units
+    if (p.kind === 'v2' || p.kind === 'solidly') {
+      if (p.r0 !== undefined) quoteReserve = p.baseIs0 ? p.r1! / 10 ** d1 : p.r0 / 10 ** d0;
+    } else if (p.L && p.sqrtP) { // active virtual reserves: x = L/sqrtP, y = L*sqrtP
+      const r = p.sqrtP / Q96;
+      quoteReserve = p.baseIs0 ? (p.L * r) / 10 ** d1 : (p.L / r) / 10 ** d0;
+    }
+    p.liq = 2 * quoteReserve * qu;
+    if (!p.migAt && !p.excluded && p.lastT && (p.liq >= PULSE.MIGRATE_LIQ || (p.mc >= PULSE.MIGRATE_MC && p.liq >= PULSE.MIGRATE_MIN_LIQ))) p.migAt = p.lastT;
+  }
+
+  // ---------------- anchor (quote USD) prices ----------------
+  private updAnchor(p: Pool, tsSec: number) {
+    if (!p.excluded || !p.pq || !p.base || !p.quote) return;
+    if (!QUOTES.includes(p.base) || !QUOTES.includes(p.quote)) return;
+    if (STABLES.has(p.base) && STABLES.has(p.quote)) return;
+    if (HYPE_LIKE.has(p.base) && HYPE_LIKE.has(p.quote)) return;
+    let target: string, usd: number;
+    if (STABLES.has(p.base)) { target = p.quote; usd = (this.quoteUsd.get(p.base) || 1) / p.pq; } // e.g. USDC/WHYPE -> HYPE = 1/pq
+    else { const qu = this.quoteUsd.get(p.quote); if (!qu) return; target = p.base; usd = p.pq * qu; }
+    if (STABLES.has(target) || !isFinite(usd) || usd <= 0) return;
+    const w = Math.max(p.liq, 1);
+    if (w < 5000 && this.quoteUsd.has(target)) return; // ignore dust pools once a price exists
+    // HYPE must come from stable pairs only (avoid circularity through KNTQ/MONTRA)
+    if (HYPE_LIKE.has(target) && !STABLES.has(p.base) && !STABLES.has(p.quote)) return;
+    let m = this.anchor.get(target); if (!m) this.anchor.set(target, m = new Map());
+    m.set(p.id, { usd, w, t: tsSec });
+    const arr = [...m.values()].filter(x => tsSec - x.t < 3600).sort((a, b) => a.usd - b.usd);
+    if (!arr.length) return;
+    const tot = arr.reduce((s, x) => s + x.w, 0); let acc = 0, med = arr[0].usd;
+    for (const x of arr) { acc += x.w; if (acc >= tot / 2) { med = x.usd; break; } }
+    if (HYPE_LIKE.has(target)) { for (const h of HYPE_LIKE) this.quoteUsd.set(h, med); } else this.quoteUsd.set(target, med);
+  }
+
+  async seedAnchors() {
+    // Seed HYPE/USD from deepest v3 USDC/WHYPE pools' slot0 so historical USD values are sane before the first anchor swap.
+    const seeds = ['0xd329b88ba62483918c3f6c9421178345cf9eebc2', '0x97796d80b6a1db78632f7451196b04f307329eb6'];
+    for (const id of seeds) {
+      const p = this.pools.get(id); if (!p) continue;
+      await this.ensureTokens([p.t0, p.t1]); if (!this.prepare(p)) continue;
+      const s = await rpc<string>('eth_call', [{ to: id, data: SEL.slot0 }, 'latest']).catch(() => null);
+      if (!s) continue;
+      const pq = this.priceFromSqrt(p, Number(u(s.slice(2, 66))));
+      const qu = this.quoteUsd.get(p.quote!) || 0;
+      if (STABLES.has(p.base!)) { const hype = 1 / pq; if (hype > 0) { for (const h of HYPE_LIKE) this.quoteUsd.set(h, hype); } }
+      else if (qu) for (const h of HYPE_LIKE) this.quoteUsd.set(h, pq * qu);
+      if (this.hypeUsd()) break;
+    }
+    // MONTRA / KNTQ seeds via their deepest WHYPE v3 pools
+    for (const id of ['0xde07161f99a7c01c56f602e73f31918cbdac9bbc', '0xfaaf52394737a2cca1853798e5641a6d8e7e4d92']) {
+      const p = this.pools.get(id); if (!p) continue;
+      await this.ensureTokens([p.t0, p.t1]); if (!this.prepare(p)) continue;
+      const s = await rpc<string>('eth_call', [{ to: id, data: SEL.slot0 }, 'latest']).catch(() => null);
+      if (!s) continue; const pq = this.priceFromSqrt(p, Number(u(s.slice(2, 66))));
+      const qu = this.quoteUsd.get(p.quote!) || 0; if (pq && qu) this.quoteUsd.set(p.base!, pq * qu);
+    }
+    console.log('[anchors] seeded', Object.fromEntries(this.quoteUsd));
+  }
+
+  // ---------------- log processing ----------------
+  /** Process an ordered batch of logs. live=true emits realtime events. */
+  async processLogs(logs: Log[], live: boolean, seenAt?: number) {
+    const seen = seenAt || Date.now();
+    // unknown v4 pools (created before our window): resolve their Initialize first
+    const unknown = new Set<string>();
+    for (const l of logs) { const t = l.topics[0]; if ((t === T.V4_SWAP || t === T.V4_MODLIQ) && V4_MANAGERS[l.address.toLowerCase()]) { const id = l.topics[1].toLowerCase(); if (!this.pools.has(id) && !this.v4Missing.has(id)) unknown.add(id); } }
+    const inits = new Set(logs.filter(l => l.topics[0] === T.V4_INIT).map(l => l.topics[1].toLowerCase()));
+    for (const id of inits) unknown.delete(id);
+    if (unknown.size) {
+      if (!live) await this.resolveV4([...unknown]);
+      else {
+        // defer this pool's logs (keeps per-pool ordering) without blocking the live loop
+        const fresh: string[] = [];
+        const keep: Log[] = [];
+        for (const l of logs) {
+          const id = (l.topics[0] === T.V4_SWAP || l.topics[0] === T.V4_MODLIQ) ? l.topics[1].toLowerCase() : '';
+          if (id && (unknown.has(id) || this.v4Pending.has(id))) { let b = this.v4Pending.get(id); if (!b) { this.v4Pending.set(id, b = []); fresh.push(id); } b.push(l); }
+          else keep.push(l);
+        }
+        logs = keep;
+        if (fresh.length) this.resolveV4(fresh).then(async () => {
+          for (const id of fresh) { const buf = this.v4Pending.get(id) || []; this.v4Pending.delete(id); if (buf.length && this.pools.has(id)) await this.processLogs(buf, true, seen); }
+        }).catch(() => { for (const id of fresh) this.v4Pending.delete(id); });
+      }
+    } else if (live && this.v4Pending.size) {
+      logs = logs.filter(l => { const id = (l.topics[0] === T.V4_SWAP || l.topics[0] === T.V4_MODLIQ) ? l.topics[1].toLowerCase() : ''; if (id && this.v4Pending.has(id)) { this.v4Pending.get(id)!.push(l); return false; } return true; });
+    }
+    const newPools: Pool[] = [];
+    // 1) registry events first (a pool's Initialize precedes its swaps by logIndex anyway)
+    for (const l of logs) {
+      const t = l.topics[0];
+      if (t === T.MONTRA_LAUNCH) this.regMontra(l);
+      else if (t === T.V4_INIT) { if (!this.pools.has(l.topics[1].toLowerCase())) { const p = this.regV4(l); if (p) { p.seenMs = seen; newPools.push(p); } } }
+      else if (t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL) {
+        const before = this.pools.size; const p = this.regFactory(l); if (p && this.pools.size > before) { p.seenMs = seen; newPools.push(p); }
+      }
+    }
+    // 2) token metadata for every pool touched in this batch
+    const touched = new Set<Pool>();
+    for (const l of logs) { const p = this.poolOf(l); if (p) touched.add(p); }
+    for (const p of newPools) touched.add(p);
+    const needTok: string[] = [];
+    for (const p of touched) if (!p.ready) needTok.push(p.t0, p.t1);
+    if (needTok.length) await this.ensureTokens(needTok);
+    for (const p of touched) this.prepare(p);
+    // 3) state events in order
+    const swapsOut: { p: Pool; tr: Trade; bars: Record<string, { usd: Bar; nat: Bar }> }[] = [];
+    for (const l of logs) {
+      const t = l.topics[0];
+      if (t === T.TRANSFER) { this.onTransfer(l); continue; }
+      const p = this.poolOf(l); if (!p || !p.ready) continue;
+      if (t === T.V4_MODLIQ) {
+        const dl = Number(s256(word(l.data, 2))); const tl = Number(sN(word(l.data, 0), 24)), tu = Number(sN(word(l.data, 1), 24));
+        if (p.sqrtP) { const tick = Math.log((p.sqrtP / Q96) ** 2) / Math.log(1.0001); if (tick >= tl && tick < tu) p.L = Math.max(0, (p.L || 0) + dl); }
+        this.mark(p);
+      } else if (t === T.SYNC || t === T.SYNC_SOLIDLY) {
+        p.r0 = Number(u(word(l.data, 0))); p.r1 = Number(u(word(l.data, 1)));
+        if (p.r0 > 0 && p.r1 > 0) {
+          const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
+          const p1per0 = (p.r1 / 10 ** d1) / (p.r0 / 10 ** d0); p.pq = p.baseIs0 ? p1per0 : 1 / p1per0;
+          p.pu = p.pq * (this.quoteUsd.get(p.quote!) || 0); this.mark(p);
+        }
+      } else if (t === T.V4_SWAP || t === T.V3_SWAP || t === T.V2_SWAP || t === T.VELO_SWAP) {
+        const r = this.onSwap(p, l, seen); if (r) swapsOut.push(r);
+      }
+    }
+    if (live) {
+      for (const p of newPools) if (p.ready && !p.excluded) {
+        const bt = this.tokens.get(p.base!); if (bt?.creator && !p.creator) p.creator = bt.creator;
+        if (bt && !bt.image && bt.tokenUri) this.resolveImage(bt.a, 900).then(() => this.emit('pool:new', p)); // brief wait so the first event has the image
+        else this.emit('pool:new', p);
+      }
+      for (const s of swapsOut) { this.emit('swap', s.p, s.tr, s.bars); }
+      // resolve makers (tx.from) for the trade tape & unique-trader counts
+      if (swapsOut.length) this.resolveMakers(swapsOut.map(s => ({ pool: s.p, tr: s.tr })), true).catch(() => {});
+      for (const p of newPools) if (p.ready && !p.excluded) { this.resolveCreator(p).catch(() => {}); this.queueHolders(p.base!, true, p.cB); }
+    } else {
+      for (const s of swapsOut) if (!s.p.excluded && s.p.cT > nowS() - 86400) this.makerQueue.push({ pool: s.p, tr: s.tr });
+      for (const p of touched) if (p.ready && !p.creator) { const bt = this.tokens.get(p.base!); if (bt?.creator) p.creator = bt.creator; }
+    }
+  }
+
+  private poolOf(l: Log): Pool | undefined {
+    const t = l.topics[0];
+    if (t === T.V4_SWAP || t === T.V4_MODLIQ || t === T.V4_INIT) { return V4_MANAGERS[l.address.toLowerCase()] ? this.pools.get(l.topics[1].toLowerCase()) : undefined; }
+    if (t === T.V3_SWAP || t === T.V2_SWAP || t === T.VELO_SWAP || t === T.SYNC || t === T.SYNC_SOLIDLY) return this.pools.get(l.address.toLowerCase());
+    if (t === T.V3_POOL || t === T.AERO_CL_POOL) return this.pools.get(addr(word(l.data, t === T.V3_POOL ? 1 : 0)));
+    if (t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL) return this.pools.get(addr(word(l.data, 0)));
+    return undefined;
+  }
+
+  private onSwap(p: Pool, l: Log, seen: number) {
+    const t = l.topics[0]; const d0 = this.tokens.get(p.t0)!.dec, d1 = this.tokens.get(p.t1)!.dec;
+    let a0: number, a1: number; // user's perspective: negative = user paid into pool
+    if (t === T.V4_SWAP || t === T.V3_SWAP) {
+      if (t === T.V4_SWAP) { a0 = Number(sN(word(l.data, 0), 128)); a1 = Number(sN(word(l.data, 1), 128)); } // v4 BalanceDelta: swapper-perspective
+      else { a0 = -Number(s256(word(l.data, 0))); a1 = -Number(s256(word(l.data, 1))); } // v3: pool-perspective -> flip
+      const sq = Number(u(word(l.data, 2))), L = Number(u(word(l.data, 3)));
+      if (a0 === 0 || a1 === 0 || L === 0) { p.sqrtP = sq; p.L = L; this.mark(p); return null; } // empty-range / zero-amount swaps carry no price
+      const pq = this.priceFromSqrt({ ...p, baseIs0: p.baseIs0 } as Pool, sq);
+      // sanity: post-swap marginal price must be within 50x of execution price (guards range-edge prints)
+      const exec = (Math.abs(p.baseIs0 ? a1 : a0) / 10 ** (p.baseIs0 ? d1 : d0)) / (Math.abs(p.baseIs0 ? a0 : a1) / 10 ** (p.baseIs0 ? d0 : d1));
+      p.sqrtP = sq; p.L = L;
+      p.pq = pq > 0 && exec > 0 && (pq / exec > 50 || exec / pq > 50) ? exec : pq;
+    } else { // v2 / velo: in/out
+      const i0 = Number(u(word(l.data, 0))), i1 = Number(u(word(l.data, 1))), o0 = Number(u(word(l.data, 2))), o1 = Number(u(word(l.data, 3)));
+      a0 = o0 - i0; a1 = o1 - i1; // pq already updated by preceding Sync
+      if (a0 === 0 || a1 === 0) return null;
+    }
+    const qRaw = p.baseIs0 ? a1 : a0, bRaw = p.baseIs0 ? a0 : a1;
+    const qa = Math.abs(qRaw) / 10 ** (p.baseIs0 ? d1 : d0), ba = Math.abs(bRaw) / 10 ** (p.baseIs0 ? d0 : d1);
+    if (!(p.pq > 0) || !isFinite(p.pq) || ba === 0) return null;
+    const side: 'buy' | 'sell' = qRaw < 0 ? 'buy' : 'sell';
+    const qu = this.quoteUsd.get(p.quote!) || 0;
+    p.pu = p.pq * qu; const usd = qa * qu;
+    const ts = parseInt(l.blockTimestamp || '0', 16) || nowS(); const bn = parseInt(l.blockNumber, 16);
+    p.lastT = ts; p.lastB = bn;
+    this.mark(p); this.updAnchor(p, ts);
+    const tr: Trade = { t: ts, b: bn, li: parseInt(l.logIndex, 16), h: l.transactionHash, side, qa, ba, usd, p: p.pu, pq: p.pq, mk: null, seen };
+    // rolling minute buckets
+    const m = Math.floor(ts / 60); const mins = p.mins!; let last = mins[mins.length - 1];
+    if (!last || last.m !== m) { last = { m, vol: 0, b: 0, s: 0, bv: 0, sv: 0 }; mins.push(last); if (mins.length > 1500) mins.splice(0, mins.length - 1440); }
+    last.vol += usd; if (side === 'buy') { last.b++; last.bv += usd; p.buys!++; } else { last.s++; last.sv += usd; p.sells!++; }
+    p.trades!.push(tr); if (p.trades!.length > 240) p.trades!.splice(0, 40);
+    const bars = p.candles!.apply(ts, p.pu, p.pq, usd, qa);
+    return { p, tr, bars };
+  }
+
+  // ---------------- makers (tx.from) ----------------
+  async resolveMakers(items: { pool: Pool; tr: Trade }[], live: boolean) {
+    const hashes = [...new Set(items.map(i => i.tr.h))];
+    const res = await rpcBatch(hashes.map(h => ['eth_getTransactionByHash', [h]] as [string, unknown[]]));
+    const from = new Map<string, string>(); hashes.forEach((h, i) => { if (res[i]?.from) from.set(h, res[i].from.toLowerCase()); });
+    for (const { pool, tr } of items) {
+      const f = from.get(tr.h); if (!f) continue; tr.mk = f; pool.makers!.add(f);
+      if (live) this.emit('trade', pool, tr);
+    }
+  }
+  async makerWorker() {
+    for (;;) {
+      if (!this.makerQueue.length) { await sleep(500); continue; }
+      const batch = this.makerQueue.splice(this.makerQueue.length - 300, 300); // newest first
+      try { await this.resolveMakers(batch, false); } catch { this.makerQueue.push(...batch); await sleep(2000); }
+      await sleep(50);
+    }
+  }
+
+  // ---------------- creator / dev ----------------
+  async resolveCreator(p: Pool) {
+    if (p.creator || p.creatorTried) return; p.creatorTried = true;
+    // creator = sender of the pool-creation tx (Montra creator comes from the Launch event)
+    const logs = await getLogsRange({ address: p.kind === 'v4' ? p.src : p.src, topics: p.kind === 'v4' ? [T.V4_INIT, p.id] : [null] }, p.cB, p.cB).catch(() => []);
+    const l = logs.find(x => p.kind === 'v4' || x.data.includes(p.id.slice(2))); if (!l) return;
+    const tx = await rpc<any>('eth_getTransactionByHash', [l.transactionHash]).catch(() => null);
+    if (tx?.from) p.creator = tx.from.toLowerCase();
+  }
+
+  // ---------------- holders ----------------
+  queueHolders(token: string, front = false, hint = 0) {
+    if (!token || QUOTES.includes(token) || this.holders.has(token)) return;
+    this.holders.set(token, { bal: new Map(), state: 'queued', buf: [], count: 0, top10: null, topAt: 0, hint });
+    front ? this.holderQueue.unshift(token) : this.holderQueue.push(token);
+  }
+  private onTransfer(l: Log) {
+    const tok = l.address.toLowerCase(); const h = this.holders.get(tok); if (!h || h.state === 'failed') return;
+    if (h.state !== 'ready') { h.buf.push(l); return; }
+    this.applyTransfer(h, l);
+  }
+  private applyTransfer(h: Holders, l: Log) {
+    if (l.topics.length < 3) return;
+    const from = addr(l.topics[1]), to = addr(l.topics[2]); const v = u(l.data.slice(2, 66));
+    if (v === 0n) return;
+    if (from !== NATIVE) { const b = (h.bal.get(from) || 0n) - v; if (b > 0n) h.bal.set(from, b); else { if (h.bal.delete(from)) h.count--; } }
+    if (to !== NATIVE) { const prev = h.bal.get(to) || 0n; if (prev === 0n) h.count++; h.bal.set(to, prev + v); }
+  }
+  async holderWorker() {
+    const run = async () => {
+      for (;;) {
+        const tok = this.holderQueue.shift(); if (!tok) { await sleep(300); continue; }
+        const h = this.holders.get(tok); if (!h || h.state !== 'queued') continue;
+        h.state = 'loading';
+        try {
+          const to = this.processed; let from = 0;
+          // narrow start: earliest pool for this token is a lower bound for "interesting" history; token mint may precede pool
+          from = h.hint ? Math.max(0, h.hint - 200_000) : 0;
+          const logs: Log[] = []; const step = 2_000_000;
+          for (let s = from; s <= to; s += step) {
+            logs.push(...await getLogsRange({ address: tok, topics: [T.TRANSFER] }, s, Math.min(to, s + step - 1)));
+            if (logs.length > 400_000) throw new Error('too many transfers');
+          }
+          logs.sort(cmpLog);
+          // verify we caught the mint; if not, scan from genesis
+          if (from > 0 && !logs.some(l => addr(l.topics[1] || '0x0') === NATIVE)) {
+            for (let s = 0; s < from; s += step) logs.unshift(...await getLogsRange({ address: tok, topics: [T.TRANSFER] }, s, Math.min(from - 1, s + step - 1)));
+            logs.sort(cmpLog);
+          }
+          for (const l of logs) this.applyTransfer(h, l);
+          for (const l of h.buf) if (parseInt(l.blockNumber, 16) > to) this.applyTransfer(h, l);
+          h.buf = []; h.state = 'ready';
+        } catch (e: any) { h.state = 'failed'; h.buf = []; h.bal.clear(); console.log('[holders] failed', tok, e.message); }
+      }
+    };
+    await Promise.all([run(), run(), run()]);
+  }
+  holderInfo(p: Pool): { holders: number | null; top10: number | null; dev: number | null } {
+    const h = this.holders.get(p.base!); const tok = this.tokens.get(p.base!);
+    if (!h || h.state !== 'ready' || !tok) return { holders: null, top10: null, dev: null };
+    const supRaw = tok.supply * 10 ** tok.dec;
+    if (Date.now() - h.topAt > 3000) {
+      const excl = new Set<string>([p.src, p.id, ...Object.keys(V4_MANAGERS), MONTRA_LAUNCHER, ...DEAD]); if (p.hooks) excl.add(p.hooks);
+      const top: bigint[] = [];
+      for (const [a, b] of h.bal) { if (excl.has(a)) continue; if (top.length < 10) { top.push(b); top.sort((x, y) => (x < y ? 1 : -1)); } else if (b > top[9]) { top[9] = b; top.sort((x, y) => (x < y ? 1 : -1)); } }
+      const sum = top.reduce((s, x) => s + x, 0n);
+      h.top10 = supRaw > 0 ? (Number(sum) / supRaw) * 100 : null; h.topAt = Date.now();
+    }
+    let dev: number | null = null;
+    if (p.creator && supRaw > 0) dev = (Number(h.bal.get(p.creator) || 0n) / supRaw) * 100;
+    return { holders: h.count, top10: h.top10, dev };
+  }
+  topHolders(p: Pool, n = 20) {
+    const h = this.holders.get(p.base!); const tok = this.tokens.get(p.base!); if (!h || h.state !== 'ready' || !tok) return null;
+    const supRaw = tok.supply * 10 ** tok.dec;
+    return [...h.bal.entries()].sort((a, b) => (a[1] < b[1] ? 1 : -1)).slice(0, n).map(([a, b]) => ({
+      address: a, amount: Number(b) / 10 ** tok.dec, pct: supRaw ? (Number(b) / supRaw) * 100 : null,
+      tag: a === p.creator ? 'dev' : (V4_MANAGERS[a] || a === p.id) ? 'pool' : DEAD.has(a) ? 'burn' : null,
+    }));
+  }
+
+  // ---------------- stats & rows ----------------
+  windowStats(p: Pool, minutes: number) {
+    const cut = Math.floor(nowS() / 60) - minutes + 1; let vol = 0, b = 0, s = 0, bv = 0, sv = 0;
+    const mins = p.mins || [];
+    for (let i = mins.length - 1; i >= 0 && mins[i].m >= cut; i--) { vol += mins[i].vol; b += mins[i].b; s += mins[i].s; bv += mins[i].bv; sv += mins[i].sv; }
+    return { vol, b, s, bv, sv };
+  }
+  change(p: Pool, sec: number): number | null {
+    const bars = p.candles?.usd['1m']; if (!bars || !bars.length || !p.pu) return null;
+    const cut = nowS() - sec; let ref: number | null = null;
+    for (let i = bars.length - 1; i >= 0; i--) { if (bars[i][0] <= cut) { ref = bars[i][4]; break; } }
+    if (ref === null) { if (p.cT >= cut) ref = bars[0][1]; else return 0; } // younger than window: change since first trade
+    return ref > 0 ? ((p.pu - ref) / ref) * 100 : null;
+  }
+
+  row(p: Pool) {
+    const bt = this.tokens.get(p.base!)!, qt = this.tokens.get(p.quote!)!;
+    const w5 = this.windowStats(p, 5), w1 = this.windowStats(p, 60), w24 = this.windowStats(p, 1440);
+    const hi = this.holderInfo(p);
+    return {
+      id: p.id, dex: p.dex, lp: p.lp, kind: p.kind,
+      token: bt.a, sym: bt.symbol, name: bt.name, dec: bt.dec, supply: bt.supply,
+      imageUrl: bt.image, imageProxy: bt.image ? `${PUBLIC_BASE}/img/${bt.a}` : null, imageSrc: bt.imgSrc || null, socials: bt.socials || null,
+      quote: qt.a, qsym: qt.symbol, fee: p.fee,
+      createdAt: p.cT, createdBlock: p.cB,
+      price: p.pu, priceQ: p.pq, mc: p.mc, liq: p.liq,
+      v5m: r2(w5.vol), v1h: r2(w1.vol), v24h: r2(w24.vol),
+      b5m: w5.b, s5m: w5.s, b1h: w1.b, s1h: w1.s, b24h: w24.b, s24h: w24.s,
+      bv24h: r2(w24.bv), sv24h: r2(w24.sv),
+      ch5m: rnd(this.change(p, 300)), ch1h: rnd(this.change(p, 3600)), ch24h: rnd(this.change(p, 86400)),
+      fees24h: r2(w24.vol * (p.fee || 0) / 1e6),
+      traders: p.makers?.size || 0, holders: hi.holders, top10: rnd(hi.top10), dev: rnd(hi.dev), devAddr: p.creator,
+      lastTrade: p.lastT, migratedAt: p.migAt || null,
+      progress: Math.min(100, r2((p.mc / PULSE.MIGRATE_MC) * 100)),
+    };
+  }
+
+  /** Pulse column membership (rules documented in README). */
+  columns() {
+    const now = nowS(); const nw: Pool[] = [], st: Pool[] = [], mg: Pool[] = [];
+    for (const p of this.pools.values()) {
+      if (!p.ready || p.excluded || !p.pq) continue;
+      const age = now - p.cT;
+      const migrated = !!p.migAt;
+      if (migrated) { if (now - (p.migAt || 0) < PULSE.MIGRATED_MAX_AGE_S || age < PULSE.MIGRATED_MAX_AGE_S) mg.push(p); continue; }
+      if (age <= PULSE.NEW_MAX_AGE_S) nw.push(p);
+      if (age <= PULSE.STRETCH_MAX_AGE_S) {
+        const v5 = this.windowStats(p, 5).vol;
+        const activeRecently = p.lastT > now - PULSE.STRETCH_MAX_IDLE_S && p.liq >= PULSE.STRETCH_MIN_LIQ;
+        if (activeRecently && (p.mc >= PULSE.STRETCH_MIN_MC || v5 >= PULSE.STRETCH_MIN_VOL5M)) st.push(p);
+      }
+    }
+    const N = PULSE.COLUMN_SIZE;
+    nw.sort((a, b) => b.cB - a.cB || (b.id < a.id ? -1 : 1));
+    const stIds = new Set(st.map(p => p.id));
+    const nwF = nw.filter(p => !stIds.has(p.id)).slice(0, N); // a pool lives in exactly one column
+    st.sort((a, b) => b.mc - a.mc);
+    mg.sort((a, b) => (b.migAt || 0) - (a.migAt || 0) || b.mc - a.mc);
+    return { new: nwF, stretch: st.slice(0, N), migrated: mg.slice(0, N) };
+  }
+
+  findPool(idOrToken: string): Pool | undefined {
+    const k = idOrToken.toLowerCase(); const p = this.pools.get(k); if (p) return p;
+    let best: Pool | undefined;
+    for (const q of this.pools.values()) if (q.ready && !q.excluded && q.base === k && (!best || q.liq > best.liq)) best = q;
+    return best;
+  }
+
+  // ---------------- chain loop ----------------
+  async backfill() {
+    const head = parseInt(await rpc<string>('eth_blockNumber'), 16); this.head = head;
+    await this.scanRegistry(head);
+    await this.seedAnchors();
+    const from = Math.max(0, head - BACKFILL_BLOCKS);
+    await this.rangeIngest(from, head, [[T.V4_SWAP, T.V4_MODLIQ, T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP, T.SYNC, T.SYNC_SOLIDLY]]);
+    this.processed = head;
+    console.log(`[backfill] done; pools active=${[...this.pools.values()].filter(p => p.lastT).length}`);
+    // holders for everything that can appear in pulse
+    const cols = this.columns(); for (const c of [cols.new, cols.stretch, cols.migrated]) for (const p of c) this.queueHolders(p.base!, false, p.cB);
+    for (const p of [...cols.new, ...cols.stretch, ...cols.migrated]) this.resolveCreator(p).catch(() => {});
+    this.ready = true;
+  }
+
+  /** Fetch [from,to] in parallel chunks and process strictly in order (non-live). */
+  async rangeIngest(from: number, to: number, topics: any[]) {
+    const t0 = Date.now(); const step = 3000; const ranges: [number, number][] = [];
+    for (let s = from; s <= to; s += step) ranges.push([s, Math.min(to, s + step - 1)]);
+    const results: (Log[] | undefined)[] = []; let next = 0, done = 0, total = 0; let failed: any = null;
+    const fetcher = async () => { while (next < ranges.length && !failed) { while (next - done > 10) await sleep(20); const i = next++; try { results[i] = await getLogsRange({ topics }, ranges[i][0], ranges[i][1]); } catch (e) { failed = e; } } };
+    const fetchers = Promise.all(Array.from({ length: 8 }, fetcher));
+    for (let i = 0; i < ranges.length; i++) {
+      while (!results[i]) { if (failed) throw failed; await sleep(20); }
+      const logs = results[i]!.filter(l => this.isRegistry(l) || this.poolOf(l) || ((l.topics[0] === T.V4_SWAP || l.topics[0] === T.V4_MODLIQ) && V4_MANAGERS[l.address.toLowerCase()])).sort(cmpLog); results[i] = [];
+      total += logs.length; await this.processLogs(logs, false); done++;
+      if (done % 10 === 0) console.log(`[backfill] ${done}/${ranges.length} chunks, ${total} logs`);
+    }
+    await fetchers;
+    console.log(`[backfill] ${total} logs over ${to - from} blocks in ${Date.now() - t0}ms`);
+  }
+  private isRegistry(l: Log) { const t = l.topics[0]; return t === T.V4_INIT || t === T.V3_POOL || t === T.AERO_CL_POOL || t === T.V2_PAIR || t === T.SOLIDLY_PAIR || t === T.VELO_POOL || t === T.MONTRA_LAUNCH; }
+
+  /** After restoring a snapshot: ingest the gap (registry + swaps) then go live. */
+  async catchUp() {
+    const head = parseInt(await rpc<string>('eth_blockNumber'), 16); this.head = head;
+    if (head - this.processed > BACKFILL_BLOCKS) { console.log('[catchup] snapshot too old, full backfill'); this.processed = 0; return this.backfill(); }
+    await this.rangeIngest(this.processed + 1, head, [LIVE_TOPICS.filter(t => t !== T.TRANSFER)]);
+    this.processed = head; this.ready = true;
+    const cols = this.columns(); for (const p of [...cols.new, ...cols.stretch, ...cols.migrated]) { this.queueHolders(p.base!, false, p.cB); this.resolveCreator(p).catch(() => {}); }
+  }
+
+  async live() {
+    let emptyStreak = 0;
+    for (;;) {
+      const t0 = Date.now();
+      try {
+        const lag = this.head - this.processed;
+        let logs: Log[]; let bn: number;
+        if (lag > 1500 || emptyStreak > 20) {
+          bn = parseInt(await rpc<string>('eth_blockNumber'), 16);
+          const to = Math.min(bn, this.processed + 2000);
+          logs = await getLogsRange({ topics: [LIVE_TOPICS] }, this.processed + 1, to);
+          this.head = bn; logs.sort(cmpLog); await this.ingest(logs); this.processed = to; emptyStreak = 0;
+        } else {
+          const [b, lg] = await rpcBatch([['eth_blockNumber', []], ['eth_getLogs', [{ fromBlock: hex(this.processed + 1), toBlock: 'latest', topics: [LIVE_TOPICS] }]]], 5000);
+          bn = b ? parseInt(b, 16) : this.head; this.head = Math.max(this.head, bn);
+          logs = (lg || []) as Log[];
+          if (logs.length) {
+            logs.sort(cmpLog); await this.ingest(logs);
+            this.processed = Math.max(this.processed, parseInt(logs[logs.length - 1].blockNumber, 16)); emptyStreak = 0;
+          } else if (bn > this.processed + 3) emptyStreak++;
+        }
+        this.lat.polls++; this.lat.pollMs = Date.now() - t0; this.lat.lastLagBlocks = this.head - this.processed;
+        this.emit('block', this.processed, this.head);
+      } catch (e: any) {
+        console.log('[live] poll error', e.message); await sleep(500);
+      }
+      const dt = Date.now() - t0; if (dt < POLL_MS) await sleep(POLL_MS - dt);
+    }
+  }
+
+  private async ingest(logs: Log[]) {
+    const now = Date.now();
+    const rel = logs.filter(l => !l.removed && (l.topics[0] === T.TRANSFER ? this.holders.has(l.address.toLowerCase()) : true));
+    if (rel.length) { this.lat.lastBlockSeenMs = now; this.lat.logs += rel.length; }
+    await this.processLogs(rel, true);
+  }
+
+  async refreshSupplies() { // burns/mints change supply; refresh active bases every 5 min
+    for (;;) {
+      await sleep(60_000);
+      const act = [...this.pools.values()].filter(p => p.ready && !p.excluded && p.lastT > nowS() - 3600).map(p => p.base!);
+      const toks = [...new Set(act)].filter(a => (Date.now() - (this.tokens.get(a)?.supAt || 0)) > 300_000);
+      for (let i = 0; i < toks.length; i += 100) {
+        const chunk = toks.slice(i, i + 100);
+        const res = await rpcBatch(chunk.map(a => ['eth_call', [{ to: a, data: SEL.totalSupply }, 'latest']] as [string, unknown[]])).catch(() => []);
+        chunk.forEach((a, k) => { const t = this.tokens.get(a); if (t && res[k] && res[k] !== '0x') { t.supply = Number(u(res[k].slice(2))) / 10 ** t.dec; t.supAt = Date.now(); } });
+      }
+    }
+  }
+}
+
+export function cmpLog(a: Log, b: Log) { return parseInt(a.blockNumber, 16) - parseInt(b.blockNumber, 16) || parseInt(a.logIndex, 16) - parseInt(b.logIndex, 16); }
+const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
+const r2 = (x: number) => Math.round(x * 100) / 100;
+const rnd = (x: number | null) => (x === null || !isFinite(x) ? null : Math.round(x * 100) / 100);
+export { balanceOfData };
