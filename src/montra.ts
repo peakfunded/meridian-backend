@@ -5,7 +5,7 @@
 // one token-detail call every 1.5s for pools that are on screen.
 import { Indexer, Pool } from './indexer';
 import { MONTRA_API, MONTRA_HOOK, T } from './config';
-import { rpc, Log } from './rpc';
+import { rpc, Log, withPrio } from './rpc';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 async function getJson(path: string, ms = 8000): Promise<any | null> {
@@ -54,8 +54,8 @@ export class MontraSync {
         }
         this.stats.lists++; this.stats.lastListAt = Date.now(); this.stats.step = 'adopt ' + adopt.length;
         if (adopt.length) {
-          const ok = await Promise.race([this.ix.adopt(adopt.slice(0, 60)).then(() => true), sleep(45_000).then(() => false)]);
-          if (ok) this.stats.adopted += Math.min(60, adopt.length); else this.stats.lastErr = 'adopt timeout';
+          const ok = await Promise.race([withPrio('live', () => this.ix.adopt(adopt.slice(0, 30))).then(() => true), sleep(45_000).then(() => false)]);
+          if (ok) this.stats.adopted += Math.min(30, adopt.length); else this.stats.lastErr = 'adopt timeout';
         }
         this.stats.step = 'idle';
       } catch (e: any) { this.stats.lastErr = 'list ' + (e?.message || e); }
