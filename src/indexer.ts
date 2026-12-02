@@ -31,7 +31,7 @@ export interface Pool {
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
   mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
   migAt?: number; seenMs?: number;
-  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; // grad*: Montra launchpad graduation
+  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; traderState?: 'loading' | 'ready' | 'error'; traderSwaps?: number; traderHot?: number; // grad*: Montra launchpad graduation
 }
 
 interface Holders { hint: number; bal: Map<string, bigint>; state: 'queued' | 'loading' | 'ready' | 'failed'; buf: Log[]; count: number; top10: number | null; topAt: number; }
@@ -439,7 +439,7 @@ export class Indexer extends EventEmitter {
       const mk = swapsOut.filter(s => !s.p.excluded);
       if (mk.length) {
         const tx = this.groupTransfers(logs.filter(l => l.topics[0] === T.TRANSFER));
-        for (const s of mk) { if (!this.makerFromTransfers(s.p, s.tr, tx.get(s.tr.h))) this.waitMaker(s.p, s.tr); }
+        for (const s of mk) { if (this.makerFromTransfers(s.p, s.tr, tx.get(s.tr.h))) this.commitMaker(s.p, s.tr); else this.waitMaker(s.p, s.tr); }
       }
       for (const p of announce) if (!p.excluded) withPrio('bg', () => { this.resolveCreator(p).catch(() => {}); this.queueHolders(p.base!, true, p.cB); });
     } else {
@@ -502,8 +502,8 @@ export class Indexer extends EventEmitter {
   // tokens into the pool back to the first sender. Unmatched trades fall back to eth_getTransactionByHash.
   private mkWait = new Map<string, { pool: Pool; tr: Trade; at: number }[]>();
   makerStats = { transfers: 0, rpc: 0 };
-  private groupTransfers(logs: Log[]) { const m = new Map<string, Log[]>(); for (const l of logs) { let a = m.get(l.transactionHash); if (!a) m.set(l.transactionHash, a = []); a.push(l); } return m; }
-  private makerFromTransfers(p: Pool, tr: Trade, txl: Log[] | undefined): boolean {
+  groupTransfers(logs: Log[]) { const m = new Map<string, Log[]>(); for (const l of logs) { let a = m.get(l.transactionHash); if (!a) m.set(l.transactionHash, a = []); a.push(l); } return m; }
+  makerFromTransfers(p: Pool, tr: Trade, txl: Log[] | undefined): boolean {
     if (!txl || !p.base) return false;
     const holder = (p.kind === 'v4' ? p.src : p.id).toLowerCase();
     const xs = txl.filter(l => l.address.toLowerCase() === p.base && l.topics.length >= 3).map(l => ({ li: parseInt(l.logIndex, 16), from: addr(l.topics[1]), to: addr(l.topics[2]) })).sort((a, b) => a.li - b.li);
@@ -516,7 +516,14 @@ export class Indexer extends EventEmitter {
       for (let pv = [...xs].reverse().find(x => x.li < cur!.li && x.to === who); pv && guard++ < 6; pv = [...xs].reverse().find(x => x.li < cur!.li && x.to === who)) { cur = pv; who = pv.from; }
     }
     if (!who || who === holder || DEAD.has(who)) return false;
-    tr.mk = who; p.makers!.add(who); this.applyPos(p, tr); this.makerStats.transfers++; this.emit('trade', p, tr); return true;
+    tr.mk = who;
+    return true;
+  }
+  private commitMaker(p: Pool, tr: Trade, silent = false) {
+    if (!tr.mk) return;
+    p.makers!.add(tr.mk);
+    this.applyPos(p, tr);
+    if (!silent) { this.makerStats.transfers++; this.emit('trade', p, tr); }
   }
   private waitMaker(p: Pool, tr: Trade) {
     let a = this.mkWait.get(tr.h); if (!a) this.mkWait.set(tr.h, a = []); a.push({ pool: p, tr, at: Date.now() });
@@ -527,7 +534,7 @@ export class Indexer extends EventEmitter {
   private matchMakers(transfers: Log[]) {
     if (!this.mkWait.size) return;
     const tx = this.groupTransfers(transfers);
-    for (const [h, items] of tx) { const w = this.mkWait.get(h); if (!w) continue; this.mkWait.delete(h); for (const it of w) if (!this.makerFromTransfers(it.pool, it.tr, items)) this.mkFallback.push(it); }
+    for (const [h, items] of tx) { const w = this.mkWait.get(h); if (!w) continue; this.mkWait.delete(h); for (const it of w) { if (this.makerFromTransfers(it.pool, it.tr, items)) this.commitMaker(it.pool, it.tr); else this.mkFallback.push(it); } }
   }
   private mkFallback: { pool: Pool; tr: Trade }[] = [];
   private mkSweep() {
@@ -567,13 +574,59 @@ export class Indexer extends EventEmitter {
     this.walletIdx.set(tr.mk, w); // re-insert = most recent in LRU order
     if (this.walletIdx.size > 60000) { const k = this.walletIdx.keys().next().value as string; this.walletIdx.delete(k); }
   }
+
+  /** Parse a swap log into a Trade with no candle/tape side effects (for a full-history PnL rebuild). */
+  parseSwapTrade(p: Pool, l: Log): Trade | null {
+    const t = l.topics[0]; const d0 = this.tokenDec(p.t0), d1 = this.tokenDec(p.t1);
+    if (d0 == null || d1 == null) return null;
+    let a0: number, a1: number;
+    if (t === T.V4_SWAP || t === T.V3_SWAP) {
+      if (t === T.V4_SWAP) { a0 = Number(sN(word(l.data, 0), 128)); a1 = Number(sN(word(l.data, 1), 128)); }
+      else { a0 = -Number(s256(word(l.data, 0))); a1 = -Number(s256(word(l.data, 1))); }
+      if (a0 === 0 || a1 === 0) return null;
+    } else {
+      const i0 = Number(u(word(l.data, 0))), i1 = Number(u(word(l.data, 1))), o0 = Number(u(word(l.data, 2))), o1 = Number(u(word(l.data, 3)));
+      a0 = o0 - i0; a1 = o1 - i1; if (a0 === 0 || a1 === 0) return null;
+    }
+    const qRaw = p.baseIs0 ? a1 : a0, bRaw = p.baseIs0 ? a0 : a1;
+    const qa = Math.abs(qRaw) / 10 ** (p.baseIs0 ? d1 : d0), ba = Math.abs(bRaw) / 10 ** (p.baseIs0 ? d0 : d1);
+    if (!(ba > 0) || !isFinite(qa)) return null;
+    const side: 'buy' | 'sell' = qRaw < 0 ? 'buy' : 'sell';
+    const qu = this.quoteUsd.get(p.quote!) || 0;
+    const exec = qa / ba; const usd = qa * qu;
+    const ts = parseInt(l.blockTimestamp || '0', 16) || nowS(); const bn = parseInt(l.blockNumber, 16);
+    return { t: ts, b: bn, li: parseInt(l.logIndex, 16), h: l.transactionHash, side, qa, ba, usd, p: exec * qu, pq: exec, mk: null, seen: 0 };
+  }
+
+  /** Rebuild cost-basis for one pool from every swap log since it was created. Does not touch candles or the trade tape. */
+  applyPosInto(into: Map<string, Pos>, tr: Trade, cap = 8000) {
+    if (!tr.mk) return;
+    let ps = into.get(tr.mk);
+    if (!ps) {
+      if (into.size >= cap) {
+        let worst: string | undefined; let vol = Infinity;
+        for (const [w, v] of into) { const x = v.bu + v.su; if (x < vol) { vol = x; worst = w; } }
+        if (worst) into.delete(worst);
+      }
+      into.set(tr.mk, ps = { b: 0, s: 0, bu: 0, su: 0, nb: 0, ns: 0, first: tr.t, last: tr.t });
+    }
+    if (tr.side === 'buy') { ps.b += tr.ba; ps.bu += tr.usd; ps.nb++; } else { ps.s += tr.ba; ps.su += tr.usd; ps.ns++; }
+    ps.last = Math.max(ps.last, tr.t); ps.first = Math.min(ps.first, tr.t);
+  }
+  installPos(p: Pool, into: Map<string, Pos>, swaps: number) {
+    p.pos = into;
+    p.makers = new Set(into.keys());
+    p.traderState = 'ready'; p.traderSwaps = swaps; p.traderHot = Date.now();
+  }
+
   /** Position/PnL view of a wallet in a pool. Bought/sold are within the indexed window. */
   posView(p: Pool, wallet: string, balanceOverride?: number) {
     const ps = p.pos?.get(wallet); const tok = this.tokens.get(p.base!);
     const h = this.holders.get(p.base!);
     const bal = balanceOverride ?? (h?.state === 'ready' && tok ? Number(h.bal.get(wallet) || 0n) / 10 ** tok.dec : ps ? Math.max(0, ps.b - ps.s) : 0);
     const avg = ps && ps.b > 0 ? ps.bu / ps.b : null; // USD per token
-    const realized = ps && avg !== null ? ps.su - avg * Math.min(ps.s, ps.b) : ps ? ps.su : 0;
+    // Realized is only knowable when we saw at least one buy (cost basis). Never treat a sells-only window as profit.
+    const realized = ps && avg !== null ? ps.su - avg * Math.min(ps.s, ps.b) : null;
     const costLeft = avg !== null ? avg * bal : 0;
     const value = bal * p.pu;
     const unrealized = avg !== null ? value - costLeft : null;
@@ -581,7 +634,7 @@ export class Indexer extends EventEmitter {
       wallet, balance: bal, pct: tok && tok.supply ? (bal / tok.supply) * 100 : null, valueUsd: value,
       bought: ps?.b || 0, sold: ps?.s || 0, buyUsd: ps?.bu || 0, sellUsd: ps?.su || 0, buys: ps?.nb || 0, sells: ps?.ns || 0,
       avgEntry: avg, avgEntryMc: avg !== null && tok ? avg * tok.supply : null, realizedPnl: realized, unrealizedPnl: unrealized,
-      pnl: realized + (unrealized || 0), firstTrade: ps?.first || null, lastTrade: ps?.last || null,
+      pnl: (realized || 0) + (unrealized || 0), firstTrade: ps?.first || null, lastTrade: ps?.last || null,
       tag: wallet === p.creator ? 'dev' : (V4_MANAGERS[wallet] || wallet === p.id) ? 'pool' : DEAD.has(wallet) ? 'burn' : null,
     };
   }
@@ -592,7 +645,10 @@ export class Indexer extends EventEmitter {
     return { state: 'ready', total: arr.length, holders: arr.slice(offset, offset + limit).map(([a, b]) => this.posView(p, a, Number(b) / 10 ** tok.dec)) };
   }
   topTraders(p: Pool, sort: 'pnl' | 'volume' | 'buys' | 'sells' = 'pnl', limit = 100) {
-    const out = [...(p.pos?.keys() || [])].map(w => this.posView(p, w));
+    const excl = new Set<string>([p.src, p.id, ...Object.keys(V4_MANAGERS), MONTRA_LAUNCHER, ELEOS_LAUNCHER, ...DEAD]);
+    if (p.hooks) excl.add(p.hooks);
+    const out = [...(p.pos?.keys() || [])].filter(w => !excl.has(w)).map(w => this.posView(p, w))
+      .filter(x => x.buys > 0); // skip transfer-in / sells-only rows with no cost basis
     const key = (x: any) => sort === 'volume' ? x.buyUsd + x.sellUsd : sort === 'buys' ? x.buyUsd : sort === 'sells' ? x.sellUsd : x.pnl;
     return out.sort((a, b) => key(b) - key(a)).slice(0, limit);
   }
@@ -713,6 +769,7 @@ export class Indexer extends EventEmitter {
     const hot = new Set<string>();
     for (const p of this.pools.values()) {
       if (p.ready && !p.excluded && p.lastT && now - p.lastT < 6 * 3600) hot.add(p.id);
+      if (p.traderHot && now - p.traderHot / 1000 < 30 * 60) hot.add(p.id);
       if (p.base && this.holders.has(p.base) && p.lastT && now - p.lastT < 24 * 3600) hot.add('h:' + p.base);
     }
     let evicted = 0, holdersDropped = 0, posTrimmed = 0;

@@ -1,4 +1,5 @@
 import { MontraSync } from './montra';
+import { TraderSync } from './traders';
 import http from 'http';
 import zlib from 'zlib';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -11,6 +12,7 @@ import { ipfsCid, fetchIpfs } from './media';
 
 const ix = new Indexer();
 const montra = new MontraSync(ix);
+const traders = new TraderSync(ix);
 const persist = new Persist(ix);
 const FLUSH_MS = 200;
 
@@ -139,7 +141,7 @@ const server = http.createServer((req, res) => {
         clients: clients.size, uptimeSec: Math.round((Date.now() - ix.startedAt) / 1000), pollMs: ix.lat.pollMs, polls: ix.lat.polls,
         rpc: { calls: rpcStats.calls, errors: rpcStats.errors, lastLatencyMs: rpcStats.lastLatencyMs, publicRateLimited: rpcStats.publicRateLimited },
         feed: { mode: ix.lat.mode, ws: ix.cws ? { up: ix.cws.up, ...ix.cws.stats, msSinceLastMsg: ix.cws.lastMsg ? Date.now() - ix.cws.lastMsg : null } : null, wsLogs: ix.lat.wsLogs, gapFills: ix.lat.gapFills, gapLogs: ix.lat.gapLogs, recons: ix.lat.recons, reconMissed: ix.lat.reconMissed, transferPolls: ix.lat.transferPolls, makers: ix.makerStats }, holders: ix.holderReport(),
-        cu: cuReport(), persist: persist.status(), montra: montra.stats,
+        cu: cuReport(), persist: persist.status(), montra: montra.stats, traders: traders.stats,
         mem: Math.round(process.memoryUsage().rss / 1e6) + 'MB', heap: Math.round(process.memoryUsage().heapUsed / 1e6) + 'MB',
       });
     }
@@ -169,7 +171,7 @@ const server = http.createServer((req, res) => {
       const p = id && ix.findPool(id);
       if (!p || !p.ready) return json(req, res, 404, { error: 'unknown pool or token', id });
       if (parts[0] === 'token') {
-        const tok = ix.tokens.get(p.base!); montra.request(p);
+        const tok = ix.tokens.get(p.base!); montra.request(p); traders.request(p);
         return json(req, res, 200, { ...ix.row(p), topAvg: ix.topAvg(p), gradPq: ix.gradPq(p), pool: { id: p.id, kind: p.kind, dex: p.dex, launchpad: p.lp, manager: p.src, hooks: p.hooks, token0: p.t0, token1: p.t1, fee: p.fee, tickSpacing: p.ts }, explorer: `${EXPLORER}/address/${tok?.a}`, holdersTop: ix.topHolders(p, 20) });
       }
       if (parts[0] === 'candles') {
@@ -195,7 +197,8 @@ const server = http.createServer((req, res) => {
       }
       if (parts[0] === 'traders') {
         const sort = (url.searchParams.get('sort') || 'pnl') as any; const limit = Math.min(500, Number(url.searchParams.get('limit') || 100));
-        return json(req, res, 200, { id: p.id, token: p.base, price: p.pu, sort, traders: ix.topTraders(p, sort, limit) });
+        traders.request(p);
+        return json(req, res, 200, { id: p.id, token: p.base, price: p.pu, sort, state: p.traderState || 'loading', swapsIndexed: p.traderSwaps || 0, complete: p.traderState === 'ready', traders: ix.topTraders(p, sort, limit) });
       }
     }
     if (parts[0] === 'search') {
