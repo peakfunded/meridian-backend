@@ -52,7 +52,7 @@ export class TraderSync {
     this.stats.warmed = targets.length;
     console.log(`[traders] warm targets=${targets.length} restored=${cached} queued=${this.q.length}`);
     if (!this.busy && this.q.length) this.loop().catch(e => { this.stats.lastErr = String(e?.message || e); this.busy = false; });
-    setInterval(() => { this.enqueueTargets(); this.flushSaves(); }, 30_000).unref();
+    setInterval(() => { this.enqueueTargets(); this.flushSaves(); for (const p of this.targets()) this.queueBalances(p); }, 15_000).unref();
   }
 
   targets(): Pool[] {
@@ -185,10 +185,10 @@ export class TraderSync {
   }
 
   queueBalances(p: Pool) {
-    if (!p.ready || !p.base || !p.pos?.size) return;
+    if (!p.base || !p.pos?.size) return;
     if (p.balOfAt && Date.now() - p.balOfAt < BAL_TTL_MS) return;
     this.balQ.add(p.id);
-    if (!this.balBusy) this.balLoop().catch(() => { this.balBusy = false; });
+    if (!this.balBusy) this.balLoop().catch(e => { this.balBusy = false; this.stats.lastErr = 'balances ' + String((e as any)?.message || e); });
   }
 
   private async balLoop() {
@@ -197,7 +197,7 @@ export class TraderSync {
       const id = this.balQ.values().next().value as string;
       this.balQ.delete(id);
       const p = this.ix.pools.get(id);
-      if (p) await withPrio('bg', () => this.refreshBalances(p)).catch(e => { this.stats.lastErr = String((e as any)?.message || e); });
+      if (p) await this.refreshBalances(p).catch(e => { this.stats.lastErr = 'balances ' + String((e as any)?.message || e); });
       await sleep(30);
     }
     this.balBusy = false;
@@ -212,9 +212,9 @@ export class TraderSync {
     const wallets = this.ix.topTraders(p, 'pnl', 200).map(t => t.wallet).filter(w => !excl.has(w));
     if (!wallets.length) return;
     const bal = p.balOf || (p.balOf = new Map());
-    for (let i = 0; i < wallets.length; i += 40) {
-      const chunk = wallets.slice(i, i + 40);
-      const res = await rpcBatch(chunk.map(a => ['eth_call', [{ to: p.base, data: balanceOfData(a) }, 'latest']] as [string, unknown[]]), 15000, 10, 4);
+    for (let i = 0; i < wallets.length; i += 20) {
+      const chunk = wallets.slice(i, i + 20);
+      const res = await withPrio('live', () => rpcBatch(chunk.map(a => ['eth_call', [{ to: p.base, data: balanceOfData(a) }, 'latest']] as [string, unknown[]]), 8000, 10, 4));
       for (let j = 0; j < chunk.length; j++) {
         const raw = res[j];
         if (typeof raw !== 'string' || raw === '0x') continue;
