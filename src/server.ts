@@ -171,20 +171,30 @@ const server = http.createServer((req, res) => {
       const p = id && ix.findPool(id);
       if (!p || !p.ready) return json(req, res, 404, { error: 'unknown pool or token', id });
       if (parts[0] === 'token') {
-        const tok = ix.tokens.get(p.base!); montra.request(p); traders.request(p);
+        const tok = ix.tokens.get(p.base!); montra.request(p); traders.request(p, { traders: true, candles: true });
         return json(req, res, 200, { ...ix.row(p), topAvg: ix.topAvg(p), gradPq: ix.gradPq(p), pool: { id: p.id, kind: p.kind, dex: p.dex, launchpad: p.lp, manager: p.src, hooks: p.hooks, token0: p.t0, token1: p.t1, fee: p.fee, tickSpacing: p.ts }, explorer: `${EXPLORER}/address/${tok?.a}`, holdersTop: ix.topHolders(p, 20) });
       }
       if (parts[0] === 'candles') {
+        traders.request(p, { candles: true, traders: true });
         const tf = url.searchParams.get('tf') || '1m'; if (!TF[tf]) return json(req, res, 400, { error: 'tf must be one of ' + Object.keys(TF).join(',') });
         const unit = url.searchParams.get('unit') === 'native' ? 'native' : 'usd';
-        const limit = Math.min(5000, Number(url.searchParams.get('limit') || 1000));
+        const limit = Math.min(8000, Number(url.searchParams.get('limit') || 2000));
         const before = Number(url.searchParams.get('before') || 0) || undefined;
         const mc = url.searchParams.get('mc') === '1' ? (ix.tokens.get(p.base!)?.supply || 1) : 1;
         // fill=1 (default for 1s): continuous series with forward-filled empty buckets up to now
         const fill = (url.searchParams.get('fill') ?? (tf === '1s' ? '1' : '0')) === '1';
         const nowS = Math.floor(Date.now() / 1000);
-        const bars = (fill ? p.candles!.getFilled(tf, unit, limit, before, before ? undefined : nowS) : p.candles!.get(tf, unit, limit, before)).map(b => barObj(b, mc));
-        return json(req, res, 200, { id: p.id, tf, unit, mc: mc !== 1, initialPrice: unit === 'usd' ? p.candles!.lastUsd || p.pu : p.candles!.lastNat || p.pq, candles: bars });
+        const cset = p.candles!;
+        const bars = (fill ? cset.getFilled(tf, unit, limit, before, before ? undefined : nowS) : cset.get(tf, unit, limit, before)).map(b => barObj(b, mc));
+        return json(req, res, 200, {
+          id: p.id, tf, unit, mc: mc !== 1,
+          initialPrice: unit === 'usd' ? cset.lastUsd || p.pu : cset.lastNat || p.pq,
+          state: p.candleState || 'loading', complete: p.candleState === 'ready',
+          swapsIndexed: p.candleSwaps || 0, source: 'indexer',
+          oldest: cset.oldest(tf, unit), newest: cset.newest(tf, unit),
+          createdAt: p.cT || null,
+          candles: bars,
+        });
       }
       if (parts[0] === 'trades') {
         const limit = Math.min(400, Number(url.searchParams.get('limit') || 100));
@@ -197,7 +207,7 @@ const server = http.createServer((req, res) => {
       }
       if (parts[0] === 'traders') {
         const sort = (url.searchParams.get('sort') || 'pnl') as any; const limit = Math.min(500, Number(url.searchParams.get('limit') || 100));
-        traders.request(p);
+        traders.request(p, { traders: true, candles: true });
         return json(req, res, 200, { id: p.id, token: p.base, price: p.pu, sort, state: p.traderState || 'loading', swapsIndexed: p.traderSwaps || 0, complete: p.traderState === 'ready', traders: ix.topTraders(p, sort, limit) });
       }
     }
@@ -211,7 +221,7 @@ const server = http.createServer((req, res) => {
       }
       out.sort((a, b) => b.liq - a.liq); return json(req, res, 200, { results: out.slice(0, 25) });
     }
-    json(req, res, 404, { error: 'not found', routes: ['/health', '/pulse', '/token/:id', '/candles/:id?tf=1s|15s|1m|5m|15m|1h&unit=usd|native&mc=1', '/trades/:id', '/holders/:id?limit=&offset=', '/traders/:id?sort=pnl|volume|buys|sells', '/wallet/:addr/trades', '/search?q=', '/latency', '/img/:token', 'ws: /ws'] });
+    json(req, res, 404, { error: 'not found', routes: ['/health', '/pulse', '/token/:id', '/candles/:id?tf=1s|15s|1m|5m|15m|1h|4h|1d&unit=usd|native&mc=1&before=&limit=', '/trades/:id', '/holders/:id?limit=&offset=', '/traders/:id?sort=pnl|volume|buys|sells', '/wallet/:addr/trades', '/search?q=', '/latency', '/img/:token', 'ws: /ws'] });
   } catch (e: any) { json(req, res, 500, { error: e.message }); }
 });
 
@@ -234,7 +244,7 @@ wss.on('connection', (ws: WebSocket) => {
       ch = String(ch).toLowerCase();
       if (m.op === 'unsub') { unsub(c, ch); continue; }
       if (m.op !== 'sub') continue;
-      if (!/^(pulse|blocks|wallet:0x[0-9a-f]{40}|traders:0x[0-9a-f]{40,64}|token:0x[0-9a-f]{40,64}|candles:0x[0-9a-f]{40,64}:(1s|15s|1m|5m|15m|1h):(usd|native))$/.test(ch)) { send(c, JSON.stringify({ t: 'error', ch, error: 'bad channel' })); continue; }
+      if (!/^(pulse|blocks|wallet:0x[0-9a-f]{40}|traders:0x[0-9a-f]{40,64}|token:0x[0-9a-f]{40,64}|candles:0x[0-9a-f]{40,64}:(1s|15s|1m|5m|15m|1h|4h|1d):(usd|native))$/.test(ch)) { send(c, JSON.stringify({ t: 'error', ch, error: 'bad channel' })); continue; }
       // resolve token addresses to their main pool
       const pm = ch.match(/^(token|candles|traders):(0x[0-9a-f]+)(.*)$/);
       if (pm) { const p = ix.findPool(pm[2]); if (!p) { send(c, JSON.stringify({ t: 'error', ch, error: 'unknown pool' })); continue; } ch = `${pm[1]}:${p.id}${pm[3]}`; }

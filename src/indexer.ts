@@ -31,7 +31,7 @@ export interface Pool {
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
   mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
   migAt?: number; seenMs?: number;
-  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; traderState?: 'loading' | 'ready' | 'error'; traderSwaps?: number; traderHot?: number; // grad*: Montra launchpad graduation
+  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; traderState?: 'loading' | 'ready' | 'error'; traderSwaps?: number; traderHot?: number; candleState?: 'loading' | 'ready' | 'error'; candleSwaps?: number; candleHot?: number; // grad*: Montra launchpad graduation
 }
 
 interface Holders { hint: number; bal: Map<string, bigint>; state: 'queued' | 'loading' | 'ready' | 'failed'; buf: Log[]; count: number; top10: number | null; topAt: number; }
@@ -594,7 +594,8 @@ export class Indexer extends EventEmitter {
     const side: 'buy' | 'sell' = qRaw < 0 ? 'buy' : 'sell';
     const qu = this.quoteUsd.get(p.quote!) || 0;
     const exec = qa / ba; const usd = qa * qu;
-    const ts = parseInt(l.blockTimestamp || '0', 16) || nowS(); const bn = parseInt(l.blockNumber, 16);
+    const ts = parseInt(l.blockTimestamp || '0', 16); const bn = parseInt(l.blockNumber, 16);
+    if (!ts) return null; // never bucket a historical swap at 'now'
     return { t: ts, b: bn, li: parseInt(l.logIndex, 16), h: l.transactionHash, side, qa, ba, usd, p: exec * qu, pq: exec, mk: null, seen: 0 };
   }
 
@@ -617,6 +618,13 @@ export class Indexer extends EventEmitter {
     p.pos = into;
     p.makers = new Set(into.keys());
     p.traderState = 'ready'; p.traderSwaps = swaps; p.traderHot = Date.now();
+  }
+  /** Replace candles with a full-history set, keeping any live bars newer than the rebuild head. */
+  installCandles(p: Pool, hist: CandleSet, swaps: number) {
+    hist.keepAll = true;
+    if (p.candles) hist.mergeLiveTail(p.candles);
+    p.candles = hist;
+    p.candleState = 'ready'; p.candleSwaps = swaps; p.candleHot = Date.now();
   }
 
   /** Position/PnL view of a wallet in a pool. Bought/sold are within the indexed window. */
@@ -770,6 +778,7 @@ export class Indexer extends EventEmitter {
     for (const p of this.pools.values()) {
       if (p.ready && !p.excluded && p.lastT && now - p.lastT < 6 * 3600) hot.add(p.id);
       if (p.traderHot && now - p.traderHot / 1000 < 30 * 60) hot.add(p.id);
+      if (p.candleState === 'loading' || (p.candleHot && now - p.candleHot / 1000 < 45 * 60)) hot.add(p.id);
       if (p.base && this.holders.has(p.base) && p.lastT && now - p.lastT < 24 * 3600) hot.add('h:' + p.base);
     }
     let evicted = 0, holdersDropped = 0, posTrimmed = 0;
@@ -781,7 +790,7 @@ export class Indexer extends EventEmitter {
       }
       const cold = !hot.has(p.id) && (!p.lastT || now - p.lastT > 24 * 3600);
       if (cold && (p.candles || (p.trades && p.trades.length) || (p.pos && p.pos.size))) {
-        if (p.candles) p.candles = new CandleSet();
+        if (p.candles) { p.candles = new CandleSet(); p.candleState = undefined; p.candleSwaps = 0; }
         if (p.trades && p.trades.length > 40) p.trades.splice(0, p.trades.length - 40);
         if (p.mins && p.mins.length > 180) p.mins.splice(0, p.mins.length - 180);
         if (p.pos && p.pos.size > 200) {

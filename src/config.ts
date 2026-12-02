@@ -125,10 +125,12 @@ export const PULSE = {
 };
 
 export const TF: Record<string, { sec: number; keep: number }> = {
-  '1s': { sec: 1, keep: num('CANDLE_1S_KEEP_S', 5400) }, // 90m of sparse 1s bars (override with CANDLE_1S_KEEP_S); bounds RSS on 512MiB
+  '1s': { sec: 1, keep: num('CANDLE_1S_KEEP_S', 5400) }, // 90m of sparse 1s bars on live-only pools (override with CANDLE_1S_KEEP_S); bounds RSS on 512MiB
   '15s': { sec: 15, keep: 1440 },
   '1m': { sec: 60, keep: 1440 },
   '5m': { sec: 300, keep: 2016 },
   '15m': { sec: 900, keep: 1344 },
   '1h': { sec: 3600, keep: 720 },
+  '4h': { sec: 14400, keep: 2000 },
+  '1d': { sec: 86400, keep: 2000 },
 };

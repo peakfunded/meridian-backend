@@ -159,8 +159,11 @@ export class Persist {
 }
 
 function slimCandles(c: CandleSet) {
-  // 1s candles are short-lived; keep the rest
-  // keep the last 30 min of 1s bars (the catch-up re-ingest rebuilds the gap); older 1s history is rebuilt by backfill
-  const cut = Math.floor(Date.now() / 1000) - 1800; const j = c.toJSON();
-  j.u = { ...j.u, '1s': (j.u['1s'] || []).filter((b: any) => b[0] >= cut) }; j.n = { ...j.n, '1s': (j.n['1s'] || []).filter((b: any) => b[0] >= cut) }; return j;
+  // 1s candles are large; persist a recent window only. Higher TFs (incl. full-history keepAll sets) are kept.
+  // After a restart the 1s tail is restored; a chart open re-walks swaps to refill older 1s bars.
+  const cut = Math.floor(Date.now() / 1000) - (c.keepAll ? 6 * 3600 : 1800);
+  const j = c.toJSON();
+  j.u = { ...j.u, '1s': (j.u['1s'] || []).filter((b: any) => b[0] >= cut) };
+  j.n = { ...j.n, '1s': (j.n['1s'] || []).filter((b: any) => b[0] >= cut) };
+  return j;
 }

@@ -8,6 +8,8 @@ export class CandleSet {
   usd: Record<string, Bar[]> = {};
   nat: Record<string, Bar[]> = {};
   lastUsd = 0; lastNat = 0;
+  /** When true, live apply() does not evict old bars — used for on-demand full-history pools. */
+  keepAll = false;
 
   constructor() { for (const k of Object.keys(TF)) { this.usd[k] = []; this.nat[k] = []; } }
 
@@ -17,11 +19,12 @@ export class CandleSet {
   /** Apply a trade. Returns the changed bars per tf (for streaming). */
   apply(tsSec: number, pUsd: number, pNat: number, volUsd: number, volNat: number): Record<string, { usd: Bar; nat: Bar }> {
     const out: Record<string, { usd: Bar; nat: Bar }> = {};
+    const trim = !this.keepAll;
     for (const [k, { sec, keep }] of Object.entries(TF)) {
       const t = tsSec - (tsSec % sec);
       out[k] = {
-        usd: upd(this.usd[k], t, pUsd, volUsd, volNat, this.lastUsd, keep, sec),
-        nat: upd(this.nat[k], t, pNat, volUsd, volNat, this.lastNat, keep, sec),
+        usd: upd(this.usd[k], t, pUsd, volUsd, volNat, this.lastUsd, keep, sec, trim),
+        nat: upd(this.nat[k], t, pNat, volUsd, volNat, this.lastNat, keep, sec, trim),
       };
     }
     this.lastUsd = pUsd; this.lastNat = pNat;
@@ -34,6 +37,35 @@ export class CandleSet {
     let end = arr.length;
     if (before) { while (end > 0 && arr[end - 1][0] >= before) end--; }
     return arr.slice(Math.max(0, end - limit), end);
+  }
+
+  oldest(tf: string, unit: 'usd' | 'native' = 'usd'): number | null {
+    const arr = (unit === 'usd' ? this.usd : this.nat)[tf] || [];
+    return arr.length ? arr[0][0] : null;
+  }
+  newest(tf: string, unit: 'usd' | 'native' = 'usd'): number | null {
+    const arr = (unit === 'usd' ? this.usd : this.nat)[tf] || [];
+    return arr.length ? arr[arr.length - 1][0] : null;
+  }
+
+  /** After a full-history rebuild, fold in any live bars newer than the hist head (same-second prefers live). */
+  mergeLiveTail(live: CandleSet) {
+    for (const k of Object.keys(TF)) {
+      for (const side of ['usd', 'nat'] as const) {
+        const h = this[side][k] || (this[side][k] = []);
+        const l = live[side][k] || [];
+        if (!l.length) continue;
+        if (!h.length) { this[side][k] = l.slice(); continue; }
+        const ht = h[h.length - 1][0];
+        for (const b of l) {
+          if (b[0] < ht) continue;
+          if (b[0] === ht) h[h.length - 1] = b;
+          else h.push(b);
+        }
+      }
+    }
+    if (live.lastUsd) this.lastUsd = live.lastUsd;
+    if (live.lastNat) this.lastNat = live.lastNat;
   }
 
   /** Continuous series: empty buckets are forward-filled with flat bars (o=h=l=c=previous close, volume 0).
@@ -57,15 +89,15 @@ export class CandleSet {
     return out.slice(-limit);
   }
 
-  toJSON() { return { u: this.usd, n: this.nat, lu: this.lastUsd, ln: this.lastNat }; }
+  toJSON() { return { u: this.usd, n: this.nat, lu: this.lastUsd, ln: this.lastNat, ka: this.keepAll ? 1 : 0 }; }
   static from(j: any): CandleSet {
     const c = new CandleSet();
     for (const k of Object.keys(TF)) { c.usd[k] = j?.u?.[k] || []; c.nat[k] = j?.n?.[k] || []; }
-    c.lastUsd = j?.lu || 0; c.lastNat = j?.ln || 0; return c;
+    c.lastUsd = j?.lu || 0; c.lastNat = j?.ln || 0; c.keepAll = !!j?.ka; return c;
   }
 }
 
-function upd(arr: Bar[], t: number, p: number, vu: number, vn: number, prev: number, keep: number, sec: number): Bar {
+function upd(arr: Bar[], t: number, p: number, vu: number, vn: number, prev: number, keep: number, sec: number, trim = true): Bar {
   const last = arr[arr.length - 1];
   if (last && last[0] === t) {
     if (p > last[2]) last[2] = p;
@@ -79,6 +111,7 @@ function upd(arr: Bar[], t: number, p: number, vu: number, vn: number, prev: num
   const o = prev > 0 ? prev : p; // open = previous close for continuity (Axiom/GMGN behaviour)
   const bar: Bar = [t, o, Math.max(o, p), Math.min(o, p), p, vu, vn];
   arr.push(bar);
+  if (!trim) return bar;
   // retain a fixed time horizon (keep * tf seconds), not a bar count — bounds memory for sparse pools
   const horizon = t - keep * sec;
   if (arr.length > 64 && arr[0][0] < horizon) { let k = 0; while (k < arr.length && arr[k][0] < horizon) k++; arr.splice(0, k); }
