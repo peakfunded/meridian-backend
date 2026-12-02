@@ -89,6 +89,10 @@ export class CandleSet {
           if (!(pc > 0) || !(b[1] > 0)) continue;
           const r = b[1] / pc;
           if (r > 0.8 && r < 1.25) continue;
+          const o = b[1];
+          // The drifted open was the stale price, so it may be the bar's bogus extreme: rebuild that side from the real open/close.
+          if (o === b[3]) b[3] = Math.min(pc, b[4]);
+          if (o === b[2]) b[2] = Math.max(pc, b[4]);
           b[1] = pc; if (pc > b[2]) b[2] = pc; if (pc < b[3]) b[3] = pc; n++;
         }
       }
