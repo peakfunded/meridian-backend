@@ -19,9 +19,12 @@ export class CandleSet {
   /** Apply a trade. Returns the changed bars per tf (for streaming). */
   apply(tsSec: number, pUsd: number, pNat: number, volUsd: number, volNat: number): Record<string, { usd: Bar; nat: Bar }> {
     const out: Record<string, { usd: Bar; nat: Bar }> = {};
-    const trim = !this.keepAll;
-    for (const [k, { sec, keep }] of Object.entries(TF)) {
+    for (const [k, { sec, keep: k0 }] of Object.entries(TF)) {
       const t = tsSec - (tsSec % sec);
+      // Full-history sets keep every 1m+ bar, but 1s/15s are bounded (24h / 7d) so a 22-day pool cannot hold
+      // millions of sub-minute bars in RAM on the 512MiB box.
+      const keep = this.keepAll ? (sec === 1 ? 86_400 : sec === 15 ? 40_320 : k0) : k0;
+      const trim = !this.keepAll || sec <= 15;
       out[k] = {
         usd: upd(this.usd[k], t, pUsd, volUsd, volNat, this.lastUsd, keep, sec, trim),
         nat: upd(this.nat[k], t, pNat, volUsd, volNat, this.lastNat, keep, sec, trim),
