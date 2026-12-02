@@ -4,6 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import zlib from 'zlib';
 import { Indexer, Pool, Pos } from './indexer';
+import { BOARD_POOLS } from './config';
 import { CandleSet } from './candles';
 import { Persist } from './persist';
 
@@ -130,14 +131,16 @@ export class TradeCache {
   async restoreKnown(): Promise<number> {
     const ids = await this.knownIds();
     let n = 0;
+    // Only install board hist at boot — loading every Pulse blob blows the 512Mi budget.
     for (const id of ids) {
+      if (!BOARD_POOLS.has(id) && !this.ix.pools.get(id)?.pinned) continue;
       const p = this.ix.pools.get(id) || this.ix.findPool(id);
       if (!p) continue;
       if (p.traderState === 'ready') { n++; continue; }
       const blob = await this.load(id);
       if (blob) { this.install(p, blob); n++; }
     }
-    console.log(`[hist] restored ${n}/${ids.length} cached pools`);
+    console.log(`[hist] restored ${n}/${ids.length} cached board pools`);
     return n;
   }
 

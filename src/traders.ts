@@ -12,7 +12,7 @@ import { TradeCache } from './tradecache';
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const STEP = 250_000; // ~7h of 0.1s blocks; a single poolId filter is usually well under the 10k-log cap
 const STALE_BLOCKS = 50;
-const BAL_TTL_MS = 20_000;
+const BAL_TTL_MS = 120_000;
 
 async function ensureLogTimes(logs: Log[]) {
   const need = [...new Set(logs.filter(l => !l.blockTimestamp).map(l => l.blockNumber))];
@@ -34,12 +34,12 @@ export class TraderSync {
   private balBusy = false;
   constructor(private ix: Indexer, private cache: TradeCache) {}
 
-  /** After the indexer is live: restore persisted history, then backfill any missing/stale board+Pulse pools in the background. */
+  /** After the indexer is live: restore board history and refresh balanceOf. Pulse coins load on request only (512Mi). */
   async warm() {
     const targets = this.targets();
     let cached = 0;
     for (const p of targets) {
-      p.pinned = true;
+      p.pinned = BOARD_POOLS.has(p.id);
       if (p.traderState === 'ready' && p.candleState === 'ready' && !this.stale(p)) { cached++; continue; }
       const blob = await this.cache.load(p.id);
       if (blob) {
@@ -56,17 +56,19 @@ export class TraderSync {
     setInterval(() => { this.enqueueTargets(); this.flushSaves(); for (const p of this.balanceTargets()) this.queueBalances(p); }, 15_000).unref();
   }
 
+  /** Board coins only — pinning every Pulse pool would pin hist in RAM and OOM the 512Mi box. */
   targets(): Pool[] {
     const seen = new Set<string>();
     const out: Pool[] = [];
     const add = (p?: Pool) => { if (p?.ready && !seen.has(p.id)) { seen.add(p.id); p.pinned = p.pinned || BOARD_POOLS.has(p.id); out.push(p); } };
     for (const id of BOARD_POOLS) add(this.ix.pools.get(id) || this.ix.findPool(id));
-    const cols = this.ix.columns();
-    for (const p of [...cols.new, ...cols.stretch, ...cols.migrated]) add(p);
     return out;
   }
 
+  private rssMb() { return process.memoryUsage().rss / 1e6; }
+
   private enqueueTargets() {
+    if (this.rssMb() > 400) return;
     for (const p of this.targets()) {
       if ((p.traderState === 'ready' || p.traderState === 'partial') && !this.stale(p) && p.candleState === 'ready') continue;
       if (!this.q.includes(p.id) && this.stats.running !== p.id) this.q.push(p.id);
@@ -103,6 +105,7 @@ export class TraderSync {
   private async loop() {
     this.busy = true;
     while (this.q.length) {
+      if (this.rssMb() > 400) { console.log('[traders] defer rebuild, rss', Math.round(this.rssMb()), 'MB'); break; }
       const id = this.q.shift()!;
       const p = this.ix.pools.get(id);
       if (!p?.ready) continue;
