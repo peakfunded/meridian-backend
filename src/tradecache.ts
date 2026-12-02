@@ -17,6 +17,7 @@ export type HistBlob = {
   v: 1; id: string; savedAt: number;
   traderSwaps: number; traderBlock: number;
   candleSwaps: number; candleBlock: number;
+  complete?: boolean; walkedTo?: number;
   pos: [string, Pos][];
   candles: any;
   balOf?: [string, number][]; balOfAt?: number; balOfBlock?: number;
@@ -61,9 +62,14 @@ export class TradeCache {
   install(p: Pool, j: HistBlob) {
     p.pos = new Map(j.pos);
     p.makers = new Set(j.pos.map(([w]) => w));
+    const complete = !!j.complete;
+    // Legacy blobs stamped traderBlock=lastB mid-walk. Only a walkedTo/complete cursor is trustworthy.
+    const hasCursor = complete || j.walkedTo != null;
+    const walked = hasCursor ? (j.walkedTo || j.traderBlock || 0) : 0;
+    p.histRewalk = !hasCursor;
     p.traderSwaps = j.traderSwaps || j.pos.length;
-    p.traderBlock = Math.max(j.traderBlock || 0, p.lastB || 0);
-    p.traderState = 'partial';
+    p.traderBlock = walked;
+    p.traderState = complete ? 'ready' : 'partial';
     p.traderHot = Date.now();
     if (j.candles) {
       const cs = CandleSet.from(j.candles);
@@ -71,11 +77,11 @@ export class TradeCache {
       if (p.candles) cs.mergeLiveTail(p.candles);
       p.candles = cs;
       p.candleSwaps = j.candleSwaps || 0;
-      p.candleBlock = Math.max(j.candleBlock || 0, p.lastB || 0);
-      p.candleState = 'partial';
+      p.candleBlock = walked;
+      p.candleState = complete ? 'ready' : 'partial';
       p.candleHot = Date.now();
     }
-    if (j.balOf) {
+    if (j.balOf?.length) {
       p.balOf = new Map(j.balOf);
       p.balOfAt = j.balOfAt || 0;
       p.balOfBlock = j.balOfBlock || 0;
@@ -86,10 +92,20 @@ export class TradeCache {
     if (!p.ready || !p.pos) return;
     if (!(p.traderState === 'ready' || p.traderState === 'partial')) return;
     try {
+      if (p.histRewalk && p.traderState !== 'ready') {
+        // Keep serving the old rows, but do not persist a lastB cursor that would skip the rewalk.
+      }
+      const complete = p.traderState === 'ready' && !p.histRewalk;
+      const walked = p.histRewalk ? 0 : (p.traderBlock || 0);
+      // Do not replace a more complete cache with a slimmer mid-walk snapshot.
+      const prev = await this.load(p.id);
+      if (prev && (prev.traderSwaps || 0) > (p.traderSwaps || 0) + 100 && prev.complete && !complete) return;
+      if (prev && prev.complete && complete && (prev.traderSwaps || 0) > (p.traderSwaps || 0) + 100) return;
       const raw: HistBlob = {
         v: 1, id: p.id, savedAt: Date.now(),
-        traderSwaps: p.traderSwaps || 0, traderBlock: p.traderBlock || p.lastB || 0,
-        candleSwaps: p.candleSwaps || 0, candleBlock: p.candleBlock || p.lastB || 0,
+        traderSwaps: p.traderSwaps || 0, traderBlock: walked,
+        candleSwaps: p.candleSwaps || 0, candleBlock: p.candleBlock || walked,
+        complete, walkedTo: walked,
         pos: [...p.pos.entries()],
         candles: p.candles ? slim1s(p.candles.toJSON()) : null,
         balOf: p.balOf ? [...p.balOf.entries()] : undefined,

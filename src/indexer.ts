@@ -33,7 +33,7 @@ export interface Pool {
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
   mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
   migAt?: number; seenMs?: number;
-  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; traderState?: 'loading' | 'ready' | 'error' | 'partial'; traderSwaps?: number; traderHot?: number; traderBlock?: number; candleState?: 'loading' | 'ready' | 'error' | 'partial'; candleSwaps?: number; candleHot?: number; candleBlock?: number; pinned?: boolean; histLock?: boolean; liveBuf?: Trade[]; balOf?: Map<string, number>; balOfAt?: number; balOfBlock?: number; // grad*: Montra launchpad graduation; remaining balances are balanceOf only
+  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; traderState?: 'loading' | 'ready' | 'error' | 'partial'; traderSwaps?: number; traderHot?: number; traderBlock?: number; candleState?: 'loading' | 'ready' | 'error' | 'partial'; candleSwaps?: number; candleHot?: number; candleBlock?: number; pinned?: boolean; histLock?: boolean; liveBuf?: Trade[]; balOf?: Map<string, number>; balOfAt?: number; balOfBlock?: number; histRewalk?: boolean; // grad*: Montra launchpad graduation; remaining balances are balanceOf only; histRewalk = full rebuild of a lastB-contaminated cache
 }
 
 interface Holders { hint: number; bal: Map<string, bigint>; state: 'queued' | 'loading' | 'ready' | 'failed'; buf: Log[]; count: number; top10: number | null; topAt: number; }
@@ -629,11 +629,13 @@ export class Indexer extends EventEmitter {
     if (tr.side === 'buy') { ps.b += tr.ba; ps.bu += tr.usd; ps.nb++; } else { ps.s += tr.ba; ps.su += tr.usd; ps.ns++; }
     ps.last = Math.max(ps.last, tr.t); ps.first = Math.min(ps.first, tr.t);
   }
-  installPos(p: Pool, into: Map<string, Pos>, swaps: number) {
+  installPos(p: Pool, into: Map<string, Pos>, swaps: number, walkedTo?: number) {
     p.pos = into;
     p.makers = new Set(into.keys());
     p.traderState = 'ready'; p.traderSwaps = swaps; p.traderHot = Date.now();
-    if (this.head) p.traderBlock = this.head;
+    p.histRewalk = false;
+    if (walkedTo) p.traderBlock = walkedTo;
+    else if (!p.traderBlock && this.head) p.traderBlock = this.head;
   }
   /** After a histLock rebuild, fold live trades that arrived mid-walk (skip already-walked blocks). */
   replayLiveBuf(p: Pool) {
@@ -646,12 +648,13 @@ export class Indexer extends EventEmitter {
     }
   }
   /** Replace candles with a full-history set, keeping any live bars newer than the rebuild head. */
-  installCandles(p: Pool, hist: CandleSet, swaps: number) {
+  installCandles(p: Pool, hist: CandleSet, swaps: number, walkedTo?: number) {
     hist.keepAll = true;
     if (p.candles) hist.mergeLiveTail(p.candles);
     p.candles = hist;
     p.candleState = 'ready'; p.candleSwaps = swaps; p.candleHot = Date.now();
-    if (this.head) p.candleBlock = this.head;
+    if (walkedTo) p.candleBlock = walkedTo;
+    else if (!p.candleBlock && this.head) p.candleBlock = this.head;
   }
 
   /** Position/PnL view of a wallet in a pool. Remaining (`balance`) is real balanceOf only — never bought-sold. */

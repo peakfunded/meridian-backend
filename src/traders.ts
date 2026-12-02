@@ -30,7 +30,7 @@ export class TraderSync {
   stats = { jobs: 0, running: '', swaps: 0, lastErr: '', lastMs: 0, warmed: 0, cached: 0, balances: 0 };
   private q: string[] = [];
   private busy = false;
-  private balQ = new Set<string>();
+  private balQ: string[] = [];
   private balBusy = false;
   constructor(private ix: Indexer, private cache: TradeCache) {}
 
@@ -45,6 +45,7 @@ export class TraderSync {
       if (blob) {
         this.cache.install(p, blob);
         cached++;
+        this.queueBalances(p, true);
         if (this.stale(p) && !this.q.includes(p.id)) this.q.push(p.id);
       } else if (!this.q.includes(p.id)) this.q.push(p.id);
     }
@@ -52,7 +53,7 @@ export class TraderSync {
     this.stats.warmed = targets.length;
     console.log(`[traders] warm targets=${targets.length} restored=${cached} queued=${this.q.length}`);
     if (!this.busy && this.q.length) this.loop().catch(e => { this.stats.lastErr = String(e?.message || e); this.busy = false; });
-    setInterval(() => { this.enqueueTargets(); this.flushSaves(); for (const p of this.targets()) this.queueBalances(p); }, 15_000).unref();
+    setInterval(() => { this.enqueueTargets(); this.flushSaves(); for (const p of this.balanceTargets()) this.queueBalances(p); }, 15_000).unref();
   }
 
   targets(): Pool[] {
@@ -74,6 +75,7 @@ export class TraderSync {
   }
 
   private stale(p: Pool) {
+    if (p.histRewalk) return true;
     const head = this.ix.head || this.ix.processed || 0;
     const tb = p.traderBlock || 0, cb = p.candleBlock || 0;
     return head - Math.min(tb || head, cb || head) > STALE_BLOCKS;
@@ -86,7 +88,7 @@ export class TraderSync {
     if (!this.ix.ready && p.traderState !== 'ready' && p.traderState !== 'partial') return;
     if (p.traderState === 'ready' || p.traderState === 'partial') p.traderHot = Date.now();
     if (p.candleState === 'ready' || p.candleState === 'partial') p.candleHot = Date.now();
-    if (want.traders !== false) this.queueBalances(p);
+    if (want.traders !== false) this.queueBalances(p, true);
     const needT = want.traders !== false && p.traderState !== 'ready';
     const needC = !!want.candles && p.candleState !== 'ready';
     const needCatch = (p.traderState === 'ready' || p.candleState === 'ready') && this.stale(p);
@@ -130,22 +132,27 @@ export class TraderSync {
       return 0;
     }
     const to = this.ix.head || this.ix.processed || 0;
-    const haveT = p.traderState === 'ready' || p.traderState === 'partial' || !!(p.pos && p.pos.size);
-    const haveC = p.candleState === 'ready' || p.candleState === 'partial' || !!(p.candles && p.candles.keepAll);
+    const rewalk = !!p.histRewalk;
+    const haveT = !rewalk && (p.traderState === 'ready' || p.traderState === 'partial' || !!(p.pos && p.pos.size));
+    const haveC = !rewalk && (p.candleState === 'ready' || p.candleState === 'partial' || !!(p.candles && p.candles.keepAll));
     const fromT = haveT && p.traderBlock ? p.traderBlock + 1 : Math.max(0, p.cB);
     const fromC = haveC && p.candleBlock ? p.candleBlock + 1 : Math.max(0, p.cB);
     const from = Math.min(fromT, fromC);
     if (from > to) {
       if (haveT) p.traderState = 'ready';
       if (haveC) p.candleState = 'ready';
+      p.histRewalk = false;
       return p.traderSwaps || p.candleSwaps || 0;
     }
     await this.ix.ensureTokens([p.t0, p.t1]).catch(() => {});
+    // Rewalk builds a fresh map so the API can keep serving the previous cache until we swap it in.
     const into: Map<string, Pos> = haveT && p.pos ? p.pos : new Map();
     const hist = haveC && p.candles && p.candles.keepAll ? p.candles : new CandleSet();
     hist.keepAll = true;
     p.histLock = true;
-    p.pos = into;
+    if (!rewalk) p.pos = into;
+    let walkT = rewalk ? 0 : (p.traderBlock || 0);
+    let walkC = rewalk ? 0 : (p.candleBlock || 0);
     let swaps = haveT ? (p.traderSwaps || 0) : 0;
     let newSwaps = 0;
     try {
@@ -163,43 +170,61 @@ export class TraderSync {
             const tr = this.ix.parseSwapTrade(p, l);
             if (!tr || !tr.t) continue;
             const bn = tr.b;
-            if (bn <= (p.candleBlock || 0) && bn <= (p.traderBlock || 0)) continue;
+            if (bn <= walkC && bn <= walkT) continue;
             newSwaps++; swaps++;
-            if (bn > (p.candleBlock || 0)) hist.apply(tr.t, tr.p, tr.pq, tr.usd, tr.qa);
-            if (bn > (p.traderBlock || 0) && this.ix.makerFromTransfers(p, tr, byTx.get(tr.h))) this.ix.applyPosInto(into, tr);
+            if (bn > walkC) hist.apply(tr.t, tr.p, tr.pq, tr.usd, tr.qa);
+            if (bn > walkT && this.ix.makerFromTransfers(p, tr, byTx.get(tr.h))) this.ix.applyPosInto(into, tr);
           }
         }
-        p.traderSwaps = swaps;
-        p.candleSwaps = swaps;
-        // Expose whatever has been walked so the API stays non-blocking.
-        if (p.traderState !== 'ready') p.traderState = into.size ? 'partial' : p.traderState;
-        p.candleState = p.candleState === 'ready' ? 'ready' : 'partial';
+        walkT = b; walkC = b;
+        if (!rewalk) {
+          p.traderSwaps = swaps;
+          p.candleSwaps = swaps;
+          p.traderBlock = b; p.candleBlock = b; // last fully walked block, never the live head
+          if (p.traderState !== 'ready') p.traderState = into.size ? 'partial' : p.traderState;
+          p.candleState = p.candleState === 'ready' ? 'ready' : 'partial';
+        }
         await sleep(20);
       }
       p.traderBlock = to;
       p.candleBlock = to;
-      this.ix.installPos(p, into, swaps);
-      this.ix.installCandles(p, hist, swaps);
+      p.histRewalk = false;
+      this.ix.installPos(p, into, swaps, to);
+      this.ix.installCandles(p, hist, swaps, to);
     } finally {
       this.ix.replayLiveBuf(p);
     }
     return swaps;
   }
 
-  queueBalances(p: Pool) {
+  /** Board coins plus anything a client just opened/prefetched — not the entire Pulse list. */
+  balanceTargets(): Pool[] {
+    const now = Date.now();
+    const out: Pool[] = [];
+    const seen = new Set<string>();
+    const add = (p?: Pool) => { if (p?.pos?.size && p.base && !seen.has(p.id)) { seen.add(p.id); out.push(p); } };
+    for (const id of BOARD_POOLS) add(this.ix.pools.get(id) || this.ix.findPool(id));
+    for (const p of this.ix.pools.values()) if (p.traderHot && now - p.traderHot < 30 * 60_000) add(p);
+    return out;
+  }
+
+  queueBalances(p: Pool, front = false) {
     if (!p.base || !p.pos?.size) return;
     if (p.balOfAt && Date.now() - p.balOfAt < BAL_TTL_MS) return;
-    this.balQ.add(p.id);
+    this.balQ = this.balQ.filter(id => id !== p.id);
+    if (front) this.balQ.unshift(p.id); else this.balQ.push(p.id);
     if (!this.balBusy) this.balLoop().catch(e => { this.balBusy = false; this.stats.lastErr = 'balances ' + String((e as any)?.message || e); });
   }
 
   private async balLoop() {
     this.balBusy = true;
-    while (this.balQ.size) {
-      const id = this.balQ.values().next().value as string;
-      this.balQ.delete(id);
+    while (this.balQ.length) {
+      const id = this.balQ.shift()!;
       const p = this.ix.pools.get(id);
-      if (p) await this.refreshBalances(p).catch(e => { this.stats.lastErr = 'balances ' + String((e as any)?.message || e); });
+      if (p) {
+        await this.refreshBalances(p).catch(e => { this.stats.lastErr = 'balances ' + String((e as any)?.message || e); });
+        if (p.balOf?.size) await this.cache.save(p);
+      }
       await sleep(30);
     }
     this.balBusy = false;

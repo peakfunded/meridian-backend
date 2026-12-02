@@ -219,7 +219,7 @@ const server = http.createServer((req, res) => {
         return json(req, res, 200, {
           id: p.id, token: p.base, price: p.pu, sort, state: tState,
           swapsIndexed: p.traderSwaps || 0, complete: tState === 'ready', partial: tState === 'partial',
-          remainingSource: 'balanceOf', balancesAt: p.balOfAt || null, balancesBlock: p.balOfBlock || null,
+          remainingSource: 'balanceOf', balancesAt: p.balOfAt || null, balancesBlock: p.balOfBlock || null, balances: p.balOf?.size || 0,
           note, traders: rows,
         });
       }
