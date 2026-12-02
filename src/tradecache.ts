@@ -111,6 +111,20 @@ export class TradeCache {
     } catch (e: any) { this.lastErr = e?.message || String(e); }
   }
 
+  async restoreKnown(): Promise<number> {
+    const ids = await this.knownIds();
+    let n = 0;
+    for (const id of ids) {
+      const p = this.ix.pools.get(id) || this.ix.findPool(id);
+      if (!p) continue;
+      if (p.traderState === 'ready') { n++; continue; }
+      const blob = await this.load(id);
+      if (blob) { this.install(p, blob); n++; }
+    }
+    console.log(`[hist] restored ${n}/${ids.length} cached pools`);
+    return n;
+  }
+
   async knownIds(): Promise<string[]> {
     const ids = new Set<string>();
     try {

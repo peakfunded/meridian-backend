@@ -82,6 +82,8 @@ export class TraderSync {
   request(p: Pool, want: { traders?: boolean; candles?: boolean } = { traders: true }) {
     if (!p.ready) return;
     if (BOARD_POOLS.has(p.id)) p.pinned = true;
+    // During boot, /traders must not start a genesis walk that would race the cache restore.
+    if (!this.ix.ready && p.traderState !== 'ready' && p.traderState !== 'partial') return;
     if (p.traderState === 'ready' || p.traderState === 'partial') p.traderHot = Date.now();
     if (p.candleState === 'ready' || p.candleState === 'partial') p.candleHot = Date.now();
     if (want.traders !== false) this.queueBalances(p);

@@ -287,6 +287,7 @@ server.listen(PORT, () => console.log(`[http] listening on :${PORT}`));
   const spentTimer = setInterval(() => { if (rpcPhase.startup) persist.setStartupSpent(rpcPhase.startupSpent); else clearInterval(spentTimer); }, 5000);
   persist.start();
   const restored = await persist.load().catch(e => { console.log('[persist] load failed', e?.message || e); return false; });
+  await cache.restoreKnown().catch(e => console.log('[hist] restore failed', e?.message || e));
   if (!restored) await ix.backfill();
   else await ix.catchUp();
   flushPulse();
