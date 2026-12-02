@@ -8,12 +8,14 @@ import { Bar } from './candles';
 import { PORT, TF, CHAIN_ID, EXPLORER, PULSE } from './config';
 import { rpcStats, cuReport, rpcPhase } from './rpc';
 import { Persist } from './persist';
+import { TradeCache } from './tradecache';
 import { ipfsCid, fetchIpfs } from './media';
 
 const ix = new Indexer();
 const montra = new MontraSync(ix);
-const traders = new TraderSync(ix);
 const persist = new Persist(ix);
+const cache = new TradeCache(ix, persist);
+const traders = new TraderSync(ix, cache);
 const FLUSH_MS = 200;
 
 // ---------------- websocket hub ----------------
@@ -141,7 +143,7 @@ const server = http.createServer((req, res) => {
         clients: clients.size, uptimeSec: Math.round((Date.now() - ix.startedAt) / 1000), pollMs: ix.lat.pollMs, polls: ix.lat.polls,
         rpc: { calls: rpcStats.calls, errors: rpcStats.errors, lastLatencyMs: rpcStats.lastLatencyMs, publicRateLimited: rpcStats.publicRateLimited },
         feed: { mode: ix.lat.mode, ws: ix.cws ? { up: ix.cws.up, ...ix.cws.stats, msSinceLastMsg: ix.cws.lastMsg ? Date.now() - ix.cws.lastMsg : null } : null, wsLogs: ix.lat.wsLogs, gapFills: ix.lat.gapFills, gapLogs: ix.lat.gapLogs, recons: ix.lat.recons, reconMissed: ix.lat.reconMissed, transferPolls: ix.lat.transferPolls, makers: ix.makerStats }, holders: ix.holderReport(),
-        cu: cuReport(), persist: persist.status(), montra: montra.stats, traders: traders.stats,
+        cu: cuReport(), persist: persist.status(), hist: cache.status(), montra: montra.stats, traders: traders.stats,
         mem: Math.round(process.memoryUsage().rss / 1e6) + 'MB', heap: Math.round(process.memoryUsage().heapUsed / 1e6) + 'MB',
       });
     }
@@ -189,8 +191,8 @@ const server = http.createServer((req, res) => {
         return json(req, res, 200, {
           id: p.id, tf, unit, mc: mc !== 1,
           initialPrice: unit === 'usd' ? cset.lastUsd || p.pu : cset.lastNat || p.pq,
-          state: p.candleState || 'loading', complete: p.candleState === 'ready',
-          swapsIndexed: p.candleSwaps || 0, source: 'indexer',
+          state: p.candleState || (p.candles && p.candles.keepAll ? 'partial' : 'loading'), complete: p.candleState === 'ready',
+          swapsIndexed: p.candleSwaps || 0, source: 'indexer', partial: p.candleState === 'partial',
           oldest: cset.oldest(tf, unit), newest: cset.newest(tf, unit),
           createdAt: p.cT || null,
           candles: bars,
@@ -208,7 +210,18 @@ const server = http.createServer((req, res) => {
       if (parts[0] === 'traders') {
         const sort = (url.searchParams.get('sort') || 'pnl') as any; const limit = Math.min(500, Number(url.searchParams.get('limit') || 100));
         traders.request(p, { traders: true, candles: true });
-        return json(req, res, 200, { id: p.id, token: p.base, price: p.pu, sort, state: p.traderState || 'loading', swapsIndexed: p.traderSwaps || 0, complete: p.traderState === 'ready', traders: ix.topTraders(p, sort, limit) });
+        const tState = p.traderState || (p.pos?.size ? 'partial' : 'loading');
+        const rows = ix.topTraders(p, sort, limit);
+        const note = tState === 'ready' ? undefined
+          : tState === 'partial' ? ('Updating history… ' + (p.traderSwaps || 0) + ' swaps indexed so far')
+          : rows.length ? undefined
+          : (tState === 'loading' ? 'Indexing this new pool in the background…' : undefined);
+        return json(req, res, 200, {
+          id: p.id, token: p.base, price: p.pu, sort, state: tState,
+          swapsIndexed: p.traderSwaps || 0, complete: tState === 'ready', partial: tState === 'partial',
+          remainingSource: 'balanceOf', balancesAt: p.balOfAt || null, balancesBlock: p.balOfBlock || null,
+          note, traders: rows,
+        });
       }
     }
     if (parts[0] === 'search') {
@@ -277,6 +290,7 @@ server.listen(PORT, () => console.log(`[http] listening on :${PORT}`));
   if (!restored) await ix.backfill();
   else await ix.catchUp();
   flushPulse();
+  await traders.warm().catch(e => console.log('[traders] warm failed', e?.message || e));
   ix.live();
   ix.makerWorker(); ix.holderWorker(); ix.refreshSupplies();
   ix.imageWorker(() => [...new Set(Object.values(snapshot).flat().map(r => r.token))]);

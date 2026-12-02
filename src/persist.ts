@@ -138,8 +138,8 @@ export class Persist {
       if (active) Object.assign(base, {
         ready: true, base: p.base, quote: p.quote, baseIs0: p.baseIs0, excluded: p.excluded, L: p.L, r0: p.r0, r1: p.r1, rr0: p.rr0, rr1: p.rr1, realOk: p.realOk,
         pq: p.pq, pu: p.pu, mc: p.mc, liq: p.liq, lastT: p.lastT, lastB: p.lastB, migAt: p.migAt,
-        mins: p.mins, trades: (p.trades || []).slice(-L.tr), makers: p.makers ? [...p.makers].slice(-L.mk) : [], pos: p.pos ? [...p.pos.entries()].slice(-L.mk) : [], buys: p.buys, sells: p.sells,
-        candles: p.candles ? slimCandles(p.candles) : null,
+        mins: p.mins, trades: (p.trades || []).slice(-L.tr), makers: [], pos: [], buys: p.buys, sells: p.sells,
+        candles: p.candles ? slimCandles(p.candles) : null, // 1s-trimmed live window only; full hist is TradeCache
       });
       batch.push(base);
       if (batch.length >= 250) { if (!await push({ pools: batch })) return null; batch = []; }

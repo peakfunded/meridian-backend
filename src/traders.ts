@@ -1,15 +1,18 @@
-// On-demand full-history rebuild for one pool at a time: Top Traders cost basis and/or OHLCV candles
-// back to pool creation. Walks every Uniswap v4 Swap log since the pool was created. Transfer logs are
-// fetched only when cost basis is needed. Candle aggregation never invents prices — only real swaps,
-// bucketed by block timestamp. Does not keep raw logs or rewrite the 240-trade tape. One job at a time
-// so a 512MiB box stays within budget; live ingest is untouched.
+// Precomputed full-history Top Traders + OHLCV for board/Pulse coins.
+// Walks every Uniswap v4 Swap log since pool creation once, persists aggregates + candles
+// (Redis + disk), then incrementally catches up per new block. /traders and /candles return
+// the cache immediately and never block on a walk. One job at a time so a 512MiB box stays
+// within budget; live ingest is untouched except a short histLock during a rebuild.
 import { Indexer, Pool, Pos } from './indexer';
 import { CandleSet } from './candles';
-import { T, V4_MANAGERS } from './config';
-import { getLogsRange, withPrio, rpcBatch, Log } from './rpc';
+import { BOARD_POOLS, T, V4_MANAGERS } from './config';
+import { getLogsRange, withPrio, rpcBatch, Log, balanceOfData } from './rpc';
+import { TradeCache } from './tradecache';
 
 const sleep = (ms: number) => new Promise(r => setTimeout(r, ms));
 const STEP = 250_000; // ~7h of 0.1s blocks; a single poolId filter is usually well under the 10k-log cap
+const STALE_BLOCKS = 50;
+const BAL_TTL_MS = 20_000;
 
 async function ensureLogTimes(logs: Log[]) {
   const need = [...new Set(logs.filter(l => !l.blockTimestamp).map(l => l.blockNumber))];
@@ -24,20 +27,71 @@ async function ensureLogTimes(logs: Log[]) {
 }
 
 export class TraderSync {
-  stats = { jobs: 0, running: '', swaps: 0, lastErr: '', lastMs: 0 };
+  stats = { jobs: 0, running: '', swaps: 0, lastErr: '', lastMs: 0, warmed: 0, cached: 0, balances: 0 };
   private q: string[] = [];
   private busy = false;
-  constructor(private ix: Indexer) {}
+  private balQ = new Set<string>();
+  private balBusy = false;
+  constructor(private ix: Indexer, private cache: TradeCache) {}
+
+  /** After the indexer is live: restore persisted history, then backfill any missing/stale board+Pulse pools in the background. */
+  async warm() {
+    const targets = this.targets();
+    let cached = 0;
+    for (const p of targets) {
+      p.pinned = true;
+      if (p.traderState === 'ready' && p.candleState === 'ready' && !this.stale(p)) { cached++; continue; }
+      const blob = await this.cache.load(p.id);
+      if (blob) {
+        this.cache.install(p, blob);
+        cached++;
+        if (this.stale(p) && !this.q.includes(p.id)) this.q.push(p.id);
+      } else if (!this.q.includes(p.id)) this.q.push(p.id);
+    }
+    this.stats.cached = cached;
+    this.stats.warmed = targets.length;
+    console.log(`[traders] warm targets=${targets.length} restored=${cached} queued=${this.q.length}`);
+    if (!this.busy && this.q.length) this.loop().catch(e => { this.stats.lastErr = String(e?.message || e); this.busy = false; });
+    setInterval(() => { this.enqueueTargets(); this.flushSaves(); }, 30_000).unref();
+  }
+
+  targets(): Pool[] {
+    const seen = new Set<string>();
+    const out: Pool[] = [];
+    const add = (p?: Pool) => { if (p?.ready && !seen.has(p.id)) { seen.add(p.id); p.pinned = p.pinned || BOARD_POOLS.has(p.id); out.push(p); } };
+    for (const id of BOARD_POOLS) add(this.ix.pools.get(id) || this.ix.findPool(id));
+    const cols = this.ix.columns();
+    for (const p of [...cols.new, ...cols.stretch, ...cols.migrated]) add(p);
+    return out;
+  }
+
+  private enqueueTargets() {
+    for (const p of this.targets()) {
+      if ((p.traderState === 'ready' || p.traderState === 'partial') && !this.stale(p) && p.candleState === 'ready') continue;
+      if (!this.q.includes(p.id) && this.stats.running !== p.id) this.q.push(p.id);
+    }
+    if (!this.busy && this.q.length) this.loop().catch(e => { this.stats.lastErr = String(e?.message || e); this.busy = false; });
+  }
+
+  private stale(p: Pool) {
+    const head = this.ix.head || this.ix.processed || 0;
+    const tb = p.traderBlock || 0, cb = p.candleBlock || 0;
+    return head - Math.min(tb || head, cb || head) > STALE_BLOCKS;
+  }
 
   request(p: Pool, want: { traders?: boolean; candles?: boolean } = { traders: true }) {
     if (!p.ready) return;
-    if (p.traderState === 'ready') p.traderHot = Date.now();
-    if (p.candleState === 'ready') p.candleHot = Date.now();
+    if (BOARD_POOLS.has(p.id)) p.pinned = true;
+    if (p.traderState === 'ready' || p.traderState === 'partial') p.traderHot = Date.now();
+    if (p.candleState === 'ready' || p.candleState === 'partial') p.candleHot = Date.now();
+    if (want.traders !== false) this.queueBalances(p);
     const needT = want.traders !== false && p.traderState !== 'ready';
     const needC = !!want.candles && p.candleState !== 'ready';
-    if (!needT && !needC) return;
-    if (needT) p.traderState = 'loading';
-    if (needC) p.candleState = 'loading';
+    const needCatch = (p.traderState === 'ready' || p.candleState === 'ready') && this.stale(p);
+    if (!needT && !needC && !needCatch) return;
+    // Keep existing rows on screen: only mark loading when we have nothing to show.
+    if (needT && !p.pos?.size && p.traderState !== 'partial' && p.traderState !== 'ready') p.traderState = 'loading';
+    if (needC && p.candleState !== 'partial' && p.candleState !== 'ready') p.candleState = 'loading';
     if (!this.q.includes(p.id) && this.stats.running !== p.id) this.q.push(p.id);
     if (!this.busy) this.loop().catch(e => { this.stats.lastErr = String(e?.message || e); this.busy = false; });
   }
@@ -51,14 +105,16 @@ export class TraderSync {
       const t0 = Date.now();
       this.stats.running = p.id;
       try {
-        const n = await withPrio('live', () => this.rebuild(p));
+        const n = await withPrio('bg', () => this.rebuild(p));
         this.stats.jobs++; this.stats.swaps = n; this.stats.lastMs = Date.now() - t0; this.stats.lastErr = '';
-        // A candles request may have arrived mid-walk; re-queue if something is still marked loading.
-        if ((p.traderState === 'loading' || p.candleState === 'loading') && !this.q.includes(p.id)) this.q.push(p.id);
+        await this.cache.save(p);
+        this.queueBalances(p);
+        if ((p.traderState === 'loading' || p.candleState === 'loading' || this.stale(p)) && !this.q.includes(p.id)) this.q.push(p.id);
       } catch (e: any) {
-        if (p.traderState === 'loading') p.traderState = 'error';
-        if (p.candleState === 'loading') p.candleState = 'error';
+        if (p.traderState === 'loading') p.traderState = p.pos?.size ? 'partial' : 'error';
+        if (p.candleState === 'loading') p.candleState = (p.candles && p.candleSwaps) ? 'partial' : 'error';
         this.stats.lastErr = (e?.message || e) + '';
+        console.log('[traders] rebuild failed', p.id, this.stats.lastErr);
       }
     }
     this.stats.running = '';
@@ -71,41 +127,115 @@ export class TraderSync {
       if (p.candleState === 'loading') p.candleState = 'error';
       return 0;
     }
-    const wantT = p.traderState !== 'ready';
-    const wantC = p.candleState !== 'ready';
-    if (!wantT && !wantC) return p.traderSwaps || p.candleSwaps || 0;
-    await this.ix.ensureTokens([p.t0, p.t1]).catch(() => {});
-    const head = this.ix.head || 0;
-    const from = Math.max(0, p.cB);
-    const into = wantT ? new Map<string, Pos>() : null;
-    const hist = wantC ? new CandleSet() : null;
-    if (hist) hist.keepAll = true;
-    let swaps = 0;
-    for (let a = from; a <= head; a += STEP) {
-      const b = Math.min(a + STEP - 1, head);
-      const managers = Object.keys(V4_MANAGERS);
-      const swapLogs = p.kind === 'v4'
-        ? await getLogsRange({ address: managers, topics: [T.V4_SWAP, p.id] }, a, b)
-        : await getLogsRange({ address: p.id, topics: [[T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP]] }, a, b);
-      if (!swapLogs.length) continue;
-      await ensureLogTimes(swapLogs);
-      const byTx = wantT
-        ? this.ix.groupTransfers(await getLogsRange({ address: p.base, topics: [T.TRANSFER] }, a, b))
-        : null;
-      swapLogs.sort((x, y) => parseInt(x.blockNumber, 16) - parseInt(y.blockNumber, 16) || parseInt(x.logIndex, 16) - parseInt(y.logIndex, 16));
-      for (const l of swapLogs) {
-        const tr = this.ix.parseSwapTrade(p, l);
-        if (!tr || !tr.t) continue;
-        swaps++;
-        if (hist) hist.apply(tr.t, tr.p, tr.pq, tr.usd, tr.qa);
-        if (into && this.ix.makerFromTransfers(p, tr, byTx!.get(tr.h))) this.ix.applyPosInto(into, tr);
-      }
-      if (hist) { p.candleSwaps = swaps; }
-      // yield so live ingest / RPC buckets can breathe
-      await sleep(20);
+    const to = this.ix.head || this.ix.processed || 0;
+    const haveT = p.traderState === 'ready' || p.traderState === 'partial' || !!(p.pos && p.pos.size);
+    const haveC = p.candleState === 'ready' || p.candleState === 'partial' || !!(p.candles && p.candles.keepAll);
+    const fromT = haveT && p.traderBlock ? p.traderBlock + 1 : Math.max(0, p.cB);
+    const fromC = haveC && p.candleBlock ? p.candleBlock + 1 : Math.max(0, p.cB);
+    const from = Math.min(fromT, fromC);
+    if (from > to) {
+      if (haveT) p.traderState = 'ready';
+      if (haveC) p.candleState = 'ready';
+      return p.traderSwaps || p.candleSwaps || 0;
     }
-    if (into) this.ix.installPos(p, into, swaps);
-    if (hist) this.ix.installCandles(p, hist, swaps);
+    await this.ix.ensureTokens([p.t0, p.t1]).catch(() => {});
+    const into: Map<string, Pos> = haveT && p.pos ? p.pos : new Map();
+    const hist = haveC && p.candles && p.candles.keepAll ? p.candles : new CandleSet();
+    hist.keepAll = true;
+    p.histLock = true;
+    p.pos = into;
+    let swaps = haveT ? (p.traderSwaps || 0) : 0;
+    let newSwaps = 0;
+    try {
+      for (let a = from; a <= to; a += STEP) {
+        const b = Math.min(a + STEP - 1, to);
+        const managers = Object.keys(V4_MANAGERS);
+        const swapLogs = p.kind === 'v4'
+          ? await getLogsRange({ address: managers, topics: [T.V4_SWAP, p.id] }, a, b)
+          : await getLogsRange({ address: p.id, topics: [[T.V3_SWAP, T.V2_SWAP, T.VELO_SWAP]] }, a, b);
+        if (swapLogs.length) {
+          await ensureLogTimes(swapLogs);
+          const byTx = this.ix.groupTransfers(await getLogsRange({ address: p.base, topics: [T.TRANSFER] }, a, b));
+          swapLogs.sort((x, y) => parseInt(x.blockNumber, 16) - parseInt(y.blockNumber, 16) || parseInt(x.logIndex, 16) - parseInt(y.logIndex, 16));
+          for (const l of swapLogs) {
+            const tr = this.ix.parseSwapTrade(p, l);
+            if (!tr || !tr.t) continue;
+            const bn = tr.b;
+            if (bn <= (p.candleBlock || 0) && bn <= (p.traderBlock || 0)) continue;
+            newSwaps++; swaps++;
+            if (bn > (p.candleBlock || 0)) hist.apply(tr.t, tr.p, tr.pq, tr.usd, tr.qa);
+            if (bn > (p.traderBlock || 0) && this.ix.makerFromTransfers(p, tr, byTx.get(tr.h))) this.ix.applyPosInto(into, tr);
+          }
+        }
+        p.traderSwaps = swaps;
+        p.candleSwaps = swaps;
+        // Expose whatever has been walked so the API stays non-blocking.
+        if (p.traderState !== 'ready') p.traderState = into.size ? 'partial' : p.traderState;
+        p.candleState = p.candleState === 'ready' ? 'ready' : 'partial';
+        await sleep(20);
+      }
+      p.traderBlock = to;
+      p.candleBlock = to;
+      this.ix.installPos(p, into, swaps);
+      this.ix.installCandles(p, hist, swaps);
+    } finally {
+      this.ix.replayLiveBuf(p);
+    }
     return swaps;
+  }
+
+  queueBalances(p: Pool) {
+    if (!p.ready || !p.base || !p.pos?.size) return;
+    if (p.balOfAt && Date.now() - p.balOfAt < BAL_TTL_MS) return;
+    this.balQ.add(p.id);
+    if (!this.balBusy) this.balLoop().catch(() => { this.balBusy = false; });
+  }
+
+  private async balLoop() {
+    this.balBusy = true;
+    while (this.balQ.size) {
+      const id = this.balQ.values().next().value as string;
+      this.balQ.delete(id);
+      const p = this.ix.pools.get(id);
+      if (p) await withPrio('bg', () => this.refreshBalances(p)).catch(e => { this.stats.lastErr = String((e as any)?.message || e); });
+      await sleep(30);
+    }
+    this.balBusy = false;
+  }
+
+  /** Current ERC-20 balanceOf for the wallets we will show. Never substitutes bought-sold. */
+  async refreshBalances(p: Pool) {
+    if (!p.base || !p.pos?.size) return;
+    const tok = this.ix.tokens.get(p.base);
+    const dec = tok?.dec ?? 18;
+    const excl = new Set<string>();
+    const wallets = this.ix.topTraders(p, 'pnl', 200).map(t => t.wallet).filter(w => !excl.has(w));
+    if (!wallets.length) return;
+    const bal = p.balOf || (p.balOf = new Map());
+    for (let i = 0; i < wallets.length; i += 40) {
+      const chunk = wallets.slice(i, i + 40);
+      const res = await rpcBatch(chunk.map(a => ['eth_call', [{ to: p.base, data: balanceOfData(a) }, 'latest']] as [string, unknown[]]), 15000, 10, 4);
+      for (let j = 0; j < chunk.length; j++) {
+        const raw = res[j];
+        if (typeof raw !== 'string' || raw === '0x') continue;
+        try {
+          const n = Number(BigInt(raw)) / 10 ** dec;
+          if (Number.isFinite(n) && n >= 0) bal.set(chunk[j], n);
+        } catch {}
+      }
+    }
+    p.balOfAt = Date.now();
+    p.balOfBlock = this.ix.head || this.ix.processed || 0;
+    this.stats.balances++;
+  }
+
+  private saving = new Set<string>();
+  private flushSaves() {
+    for (const p of this.targets()) {
+      if (!p.pos?.size || this.saving.has(p.id)) continue;
+      if (!(p.traderState === 'ready' || p.traderState === 'partial')) continue;
+      this.saving.add(p.id);
+      this.cache.save(p).finally(() => this.saving.delete(p.id));
+    }
   }
 }

@@ -2,11 +2,13 @@ import { EventEmitter } from 'events';
 import {
   T, V4_MANAGERS, V4_HOOKS, FACTORIES, Kind, LIVE_TOPICS, NATIVE, QUOTES, STABLES, HYPE_LIKE, MONTRA_LAUNCHER,
   BACKFILL_BLOCKS, POLL_MS, PULSE, WHYPE, ELEOS_LAUNCHER, MONTRA_HOOK, MONTRA_GRAD_TICKS, RPC_WSS, WS_SUB_HEADS, WS_COALESCE_MS, RECON_MS, TRANSFER_POLL_MS,
+  BOARD_POOLS,
 } from './config';
 import { ChainWS } from './chainws';
 import { rpcPhase, markLive, withPrio } from './rpc';
 import { rpc, rpcBatch, getLogsRange, Log, word, u, sN, s256, addr, decodeString, SEL, balanceOfData, hex } from './rpc';
 import { CandleSet, Bar } from './candles';
+import { holdState, pnlPct } from './holdstate';
 import { publicImageUrl, imageFromTokenUri, dexscreenerImages, geckoImages, fetchIpfs, ipfsCid, ImgCache, montraImage } from './media';
 
 const Q96 = 2 ** 96;
@@ -31,7 +33,7 @@ export interface Pool {
   pq: number; pu: number; mc: number; liq: number; lastT: number; lastB: number;
   mins?: Minute[]; candles?: CandleSet; trades?: Trade[]; makers?: Set<string>; pos?: Map<string, Pos>; buys?: number; sells?: number;
   migAt?: number; seenMs?: number;
-  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; traderState?: 'loading' | 'ready' | 'error'; traderSwaps?: number; traderHot?: number; candleState?: 'loading' | 'ready' | 'error'; candleSwaps?: number; candleHot?: number; // grad*: Montra launchpad graduation
+  grad?: number; sqrt0?: number; mprog?: number; feeQ?: number; feeAt?: number; gradPq?: number; pending?: Log[]; announce?: boolean; traderState?: 'loading' | 'ready' | 'error' | 'partial'; traderSwaps?: number; traderHot?: number; traderBlock?: number; candleState?: 'loading' | 'ready' | 'error' | 'partial'; candleSwaps?: number; candleHot?: number; candleBlock?: number; pinned?: boolean; histLock?: boolean; liveBuf?: Trade[]; balOf?: Map<string, number>; balOfAt?: number; balOfBlock?: number; // grad*: Montra launchpad graduation; remaining balances are balanceOf only
 }
 
 interface Holders { hint: number; bal: Map<string, bigint>; state: 'queued' | 'loading' | 'ready' | 'failed'; buf: Log[]; count: number; top10: number | null; topAt: number; }
@@ -492,6 +494,10 @@ export class Indexer extends EventEmitter {
     if (!last || last.m !== m) { last = { m, vol: 0, b: 0, s: 0, bv: 0, sv: 0 }; mins.push(last); if (mins.length > 1500) mins.splice(0, mins.length - 1440); }
     last.vol += usd; if (side === 'buy') { last.b++; last.bv += usd; p.buys!++; } else { last.s++; last.sv += usd; p.sells!++; }
     p.trades!.push(tr); if (p.trades!.length > 240) p.trades!.splice(0, 40);
+    if (p.histLock) {
+      (p.liveBuf ||= []).push(tr);
+      return { p, tr, bars: {} as Record<string, { usd: any; nat: any }> };
+    }
     const bars = p.candles!.apply(ts, p.pu, p.pq, usd, qa);
     return { p, tr, bars };
   }
@@ -556,12 +562,21 @@ export class Indexer extends EventEmitter {
   walletIdx = new Map<string, { pool: string; tr: Trade }[]>();
   private applyPos(pool: Pool, tr: Trade) {
     if (!tr.mk) return;
+    if (pool.histLock) return; // onSwap already buffered the same Trade object (mk filled in later)
     if (!pool.pos) pool.pos = new Map();
+    const pinned = pool.pinned || BOARD_POOLS.has(pool.id) || pool.traderState === 'ready' || pool.traderState === 'partial';
+    const cap = pinned ? 8000 : 2000;
     let ps = pool.pos.get(tr.mk); if (!ps) {
-      if (pool.pos.size > 2000) { // bound per-pool wallets so 512MiB instances do not grow without cap
-        let oldest: string | undefined; let t = Infinity;
-        for (const [w, v] of pool.pos) if (v.last < t) { t = v.last; oldest = w; }
-        if (oldest) { pool.pos.delete(oldest); pool.makers?.delete(oldest); }
+      if (pool.pos.size >= cap) { // bound per-pool wallets so 512MiB instances do not grow without cap
+        if (pinned) {
+          let worst: string | undefined; let vol = Infinity;
+          for (const [w, v] of pool.pos) { const x = v.bu + v.su; if (x < vol) { vol = x; worst = w; } }
+          if (worst) { pool.pos.delete(worst); pool.makers?.delete(worst); }
+        } else {
+          let oldest: string | undefined; let t = Infinity;
+          for (const [w, v] of pool.pos) if (v.last < t) { t = v.last; oldest = w; }
+          if (oldest) { pool.pos.delete(oldest); pool.makers?.delete(oldest); }
+        }
       }
       pool.pos.set(tr.mk, ps = { b: 0, s: 0, bu: 0, su: 0, nb: 0, ns: 0, first: tr.t, last: tr.t });
     }
@@ -618,6 +633,17 @@ export class Indexer extends EventEmitter {
     p.pos = into;
     p.makers = new Set(into.keys());
     p.traderState = 'ready'; p.traderSwaps = swaps; p.traderHot = Date.now();
+    if (this.head) p.traderBlock = this.head;
+  }
+  /** After a histLock rebuild, fold live trades that arrived mid-walk (skip already-walked blocks). */
+  replayLiveBuf(p: Pool) {
+    const buf = p.liveBuf; p.liveBuf = []; p.histLock = false;
+    if (!buf?.length) return;
+    for (const tr of buf) {
+      if (!(p.candleBlock && tr.b <= p.candleBlock) && p.candles) p.candles.apply(tr.t, tr.p, tr.pq, tr.usd, tr.qa);
+      if (p.traderBlock && tr.b <= p.traderBlock) continue;
+      if (tr.mk) this.applyPos(p, tr);
+    }
   }
   /** Replace candles with a full-history set, keeping any live bars newer than the rebuild head. */
   installCandles(p: Pool, hist: CandleSet, swaps: number) {
@@ -625,25 +651,33 @@ export class Indexer extends EventEmitter {
     if (p.candles) hist.mergeLiveTail(p.candles);
     p.candles = hist;
     p.candleState = 'ready'; p.candleSwaps = swaps; p.candleHot = Date.now();
+    if (this.head) p.candleBlock = this.head;
   }
 
-  /** Position/PnL view of a wallet in a pool. Bought/sold are within the indexed window. */
+  /** Position/PnL view of a wallet in a pool. Remaining (`balance`) is real balanceOf only — never bought-sold. */
   posView(p: Pool, wallet: string, balanceOverride?: number) {
     const ps = p.pos?.get(wallet); const tok = this.tokens.get(p.base!);
-    const h = this.holders.get(p.base!);
-    const bal = balanceOverride ?? (h?.state === 'ready' && tok ? Number(h.bal.get(wallet) || 0n) / 10 ** tok.dec : ps ? Math.max(0, ps.b - ps.s) : 0);
+    const hasOf = balanceOverride != null || !!p.balOf?.has(wallet);
+    const bal = balanceOverride ?? (hasOf ? p.balOf!.get(wallet)! : null);
     const avg = ps && ps.b > 0 ? ps.bu / ps.b : null; // USD per token
+    const avgSell = ps && ps.s > 0 ? ps.su / ps.s : null;
     // Realized is only knowable when we saw at least one buy (cost basis). Never treat a sells-only window as profit.
     const realized = ps && avg !== null ? ps.su - avg * Math.min(ps.s, ps.b) : null;
-    const costLeft = avg !== null ? avg * bal : 0;
-    const value = bal * p.pu;
-    const unrealized = avg !== null ? value - costLeft : null;
+    const value = bal != null ? bal * p.pu : null;
+    const costLeft = avg !== null && bal != null ? avg * bal : null;
+    const unrealized = avg !== null && costLeft != null && value != null ? value - costLeft : null;
+    const pnl = realized == null && unrealized == null ? null : (realized || 0) + (unrealized || 0);
+    const remainingPct = bal != null && tok && tok.supply ? (bal / tok.supply) * 100 : null;
+    const hs = holdState(bal, ps?.b || 0);
+    const tag = wallet === p.creator ? 'dev' : (V4_MANAGERS[wallet] || wallet === p.id) ? 'pool' : DEAD.has(wallet) ? 'burn' : null;
     return {
-      wallet, balance: bal, pct: tok && tok.supply ? (bal / tok.supply) * 100 : null, valueUsd: value,
+      wallet, balance: bal, remaining: bal, remainingPct: remainingPct, holdState: hs,
+      pct: remainingPct, valueUsd: value,
       bought: ps?.b || 0, sold: ps?.s || 0, buyUsd: ps?.bu || 0, sellUsd: ps?.su || 0, buys: ps?.nb || 0, sells: ps?.ns || 0,
-      avgEntry: avg, avgEntryMc: avg !== null && tok ? avg * tok.supply : null, realizedPnl: realized, unrealizedPnl: unrealized,
-      pnl: (realized || 0) + (unrealized || 0), firstTrade: ps?.first || null, lastTrade: ps?.last || null,
-      tag: wallet === p.creator ? 'dev' : (V4_MANAGERS[wallet] || wallet === p.id) ? 'pool' : DEAD.has(wallet) ? 'burn' : null,
+      avgEntry: avg, avgSell, avgEntryMc: avg !== null && tok ? avg * tok.supply : null,
+      realizedPnl: realized, unrealizedPnl: unrealized, pnl, pnlPct: pnlPct(pnl, ps?.bu || 0),
+      firstTrade: ps?.first || null, lastTrade: ps?.last || null,
+      tag, tags: [] as string[],
     };
   }
   holdersFull(p: Pool, limit = 100, offset = 0) {
@@ -657,7 +691,21 @@ export class Indexer extends EventEmitter {
     if (p.hooks) excl.add(p.hooks);
     const out = [...(p.pos?.keys() || [])].filter(w => !excl.has(w)).map(w => this.posView(p, w))
       .filter(x => x.buys > 0); // skip transfer-in / sells-only rows with no cost basis
-    const key = (x: any) => sort === 'volume' ? x.buyUsd + x.sellUsd : sort === 'buys' ? x.buyUsd : sort === 'sells' ? x.sellUsd : x.pnl;
+    // Sniper: first unique buyers in the first 60s of the pool (only when we have history from creation).
+    const genesis = p.cT || 0;
+    const early = genesis ? out.filter(x => x.firstTrade && x.firstTrade <= genesis + 60).sort((a, b) => (a.firstTrade || 0) - (b.firstTrade || 0)).slice(0, 20) : [];
+    const snipers = new Set(early.map(x => x.wallet));
+    // Top10: current real balanceOf ranking, never inferred remaining.
+    const withBal = out.filter(x => x.balance != null).sort((a, b) => (b.balance || 0) - (a.balance || 0)).slice(0, 10);
+    const top10 = new Set(withBal.map(x => x.wallet));
+    for (const x of out) {
+      const tags: string[] = [];
+      if (x.tag === 'dev' || x.wallet === p.creator) tags.push('Dev');
+      if (top10.has(x.wallet)) tags.push('Top10');
+      if (snipers.has(x.wallet)) tags.push('Sniper');
+      x.tags = tags;
+    }
+    const key = (x: any) => sort === 'volume' ? x.buyUsd + x.sellUsd : sort === 'buys' ? x.buyUsd : sort === 'sells' ? x.sellUsd : (x.pnl || -Infinity);
     return out.sort((a, b) => key(b) - key(a)).slice(0, limit);
   }
 
@@ -777,20 +825,23 @@ export class Indexer extends EventEmitter {
     const hot = new Set<string>();
     for (const p of this.pools.values()) {
       if (p.ready && !p.excluded && p.lastT && now - p.lastT < 6 * 3600) hot.add(p.id);
+      if (p.pinned || BOARD_POOLS.has(p.id)) hot.add(p.id);
       if (p.traderHot && now - p.traderHot / 1000 < 30 * 60) hot.add(p.id);
-      if (p.candleState === 'loading' || (p.candleHot && now - p.candleHot / 1000 < 45 * 60)) hot.add(p.id);
+      if (p.candleState === 'loading' || p.candleState === 'partial' || p.traderState === 'partial' || (p.candleHot && now - p.candleHot / 1000 < 45 * 60)) hot.add(p.id);
       if (p.base && this.holders.has(p.base) && p.lastT && now - p.lastT < 24 * 3600) hot.add('h:' + p.base);
     }
     let evicted = 0, holdersDropped = 0, posTrimmed = 0;
     for (const p of this.pools.values()) {
       if (!p.ready) continue;
-      if (p.pos && p.pos.size > 2000) {
-        const arr = [...p.pos.entries()].sort((a, b) => a[1].last - b[1].last);
-        for (const [w] of arr.slice(0, p.pos.size - 2000)) { p.pos.delete(w); p.makers?.delete(w); posTrimmed++; }
+      const pinned = p.pinned || BOARD_POOLS.has(p.id) || p.traderState === 'ready' || p.traderState === 'partial' || p.candleState === 'ready' || p.candleState === 'partial';
+      const posCap = pinned ? 8000 : 2000;
+      if (p.pos && p.pos.size > posCap) {
+        const arr = [...p.pos.entries()].sort((a, b) => (a[1].bu + a[1].su) - (b[1].bu + b[1].su));
+        for (const [w] of arr.slice(0, p.pos.size - posCap)) { p.pos.delete(w); p.makers?.delete(w); posTrimmed++; }
       }
-      const cold = !hot.has(p.id) && (!p.lastT || now - p.lastT > 24 * 3600);
+      const cold = !hot.has(p.id) && !pinned && (!p.lastT || now - p.lastT > 24 * 3600);
       if (cold && (p.candles || (p.trades && p.trades.length) || (p.pos && p.pos.size))) {
-        if (p.candles) { p.candles = new CandleSet(); p.candleState = undefined; p.candleSwaps = 0; }
+        if (p.candles) { p.candles = new CandleSet(); p.candleState = undefined; p.candleSwaps = 0; p.candleBlock = 0; }
         if (p.trades && p.trades.length > 40) p.trades.splice(0, p.trades.length - 40);
         if (p.mins && p.mins.length > 180) p.mins.splice(0, p.mins.length - 180);
         if (p.pos && p.pos.size > 200) {
