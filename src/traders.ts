@@ -31,6 +31,7 @@ export class TraderSync {
   private q: string[] = [];
   private busy = false;
   private balQ: string[] = [];
+  private warmedAt = 0;
   private balBusy = false;
   constructor(private ix: Indexer, private cache: TradeCache) {}
 
@@ -46,11 +47,13 @@ export class TraderSync {
         this.cache.install(p, blob);
         cached++;
         if (!p.balOf?.size) this.queueBalances(p, true);
-        if (this.stale(p) && !this.q.includes(p.id)) this.q.push(p.id);
-      } else if (!this.q.includes(p.id)) this.q.push(p.id);
+        // Catch-up walks wait until Remaining has had a chance to fill and RSS is safe.
+      } else if (!p.balOf?.size) {
+        this.queueBalances(p, true);
+      }
     }
     this.stats.cached = cached;
-    this.stats.warmed = targets.length;
+    this.stats.warmed = targets.length; this.warmedAt = Date.now();
     console.log(`[traders] warm targets=${targets.length} restored=${cached} queued=${this.q.length}`);
     if (!this.busy && this.q.length) this.loop().catch(e => { this.stats.lastErr = String(e?.message || e); this.busy = false; });
     setInterval(() => { this.enqueueTargets(); this.flushSaves(); for (const p of this.balanceTargets()) this.queueBalances(p); }, 15_000).unref();
@@ -69,6 +72,7 @@ export class TraderSync {
 
   private enqueueTargets() {
     if (this.rssMb() > 360) return;
+    if (this.warmedAt && Date.now() - this.warmedAt < 90_000) return; // let balanceOf fill first
     for (const p of this.targets()) {
       if ((p.traderState === 'ready' || p.traderState === 'partial') && !this.stale(p) && p.candleState === 'ready') continue;
       if (!this.q.includes(p.id) && this.stats.running !== p.id) this.q.push(p.id);

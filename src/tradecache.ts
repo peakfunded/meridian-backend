@@ -112,9 +112,14 @@ export class TradeCache {
         balOf: p.balOf ? [...p.balOf.entries()] : undefined,
         balOfAt: p.balOfAt, balOfBlock: p.balOfBlock,
       };
+      // Drop 1s (and then all) candles before evicting pos+balOf from the 25MB Redis.
       let body = zlib.gzipSync(JSON.stringify(raw), { level: 6 });
-      if (body.length > MAX_PART && raw.candles) {
+      if (body.length > 250_000 && raw.candles) {
         raw.candles = slim1s(raw.candles, 1);
+        body = zlib.gzipSync(JSON.stringify(raw), { level: 6 });
+      }
+      if (body.length > 250_000 && raw.candles) {
+        raw.candles = null;
         body = zlib.gzipSync(JSON.stringify(raw), { level: 6 });
       }
       const redis = this.persist.redis;

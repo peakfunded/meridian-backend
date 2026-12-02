@@ -113,6 +113,15 @@ export class Persist {
     if (this.redis) {
       for (let i = 0; i < parts.length; i++) await this.redis.set(KEY2 + ':' + gen + ':' + i, parts[i], 'EX', 3 * 86400);
       const old = await this.redis.getBuffer(KEY2 + ':meta').catch(() => null);
+      if (old) {
+        try {
+          const om = JSON.parse(zlib.gunzipSync(old).toString());
+          if ((om.processed || 0) > (ix.processed || 0) + 50) {
+            this.lastErr = 'skip snapshot overwrite (have block ' + ix.processed + ', redis ' + om.processed + ')';
+            return;
+          }
+        } catch {}
+      }
       await this.redis.set(KEY2 + ':meta', meta);
       await this.redis.del(KEY).catch(() => 0); // drop the v1 blob (frees Key Value memory)
       if (old) { try { const om = JSON.parse(zlib.gunzipSync(old).toString()); if (om.gen !== gen) for (let i = 0; i < om.parts; i++) await this.redis.del(KEY2 + ':' + om.gen + ':' + i); } catch {} }
