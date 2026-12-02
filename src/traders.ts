@@ -154,7 +154,10 @@ export class TraderSync {
     await this.ix.ensureTokens([p.t0, p.t1]).catch(() => {});
     // Rewalk builds a fresh map so the API can keep serving the previous cache until we swap it in.
     const into: Map<string, Pos> = haveT && p.pos ? p.pos : new Map();
-    const hist = haveC && p.candles && p.candles.keepAll ? p.candles : new CandleSet();
+    // Always walk into a fresh set. A restored partial set already holds live bars newer than the walk cursor, and
+    // appending older swaps to it collapses them into the newest bar (poisoned prices/volume). absorb() merges by time.
+    const base = haveC && p.candles && p.candles.keepAll && p.candleBlock ? p.candles : null; // no cursor => untrusted bars, rebuild from creation
+    const hist = new CandleSet();
     hist.keepAll = true;
     p.histLock = true;
     if (!rewalk) p.pos = into;
@@ -199,7 +202,7 @@ export class TraderSync {
           p.traderBlock = walkT; p.candleBlock = walkC;
           p.traderSwaps = swaps; p.candleSwaps = swaps;
           if (rewalk) { p.pos = into; p.makers = new Set(into.keys()); }
-          if (p.candles !== hist) p.candles = hist;
+          if (base) { base.absorb(hist); p.candles = base; } else if (!p.candles || !p.candles.keepAll) { hist.mergeLiveTail(p.candles || new CandleSet()); p.candles = hist; } else p.candles.absorb(hist);
           return swaps;
         }
         await sleep(20);
@@ -208,7 +211,10 @@ export class TraderSync {
       p.candleBlock = to;
       p.histRewalk = false;
       this.ix.installPos(p, into, swaps, to);
-      this.ix.installCandles(p, hist, swaps, to);
+      if (base) {
+        base.absorb(hist); p.candles = base;
+        p.candleState = 'ready'; p.candleSwaps = swaps; p.candleHot = Date.now(); p.candleBlock = to;
+      } else this.ix.installCandles(p, hist, swaps, to);
     } finally {
       this.ix.replayLiveBuf(p);
     }

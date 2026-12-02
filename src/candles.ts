@@ -51,6 +51,32 @@ export class CandleSet {
     return arr.length ? arr[arr.length - 1][0] : null;
   }
 
+  /** Merge bars from another set (a walked time range) into this one by timestamp. Equal-time bars are combined
+   *  (open from the earlier, close from the later, high/low extremes, volumes summed). Never appends out of order. */
+  absorb(o: CandleSet) {
+    for (const k of Object.keys(TF)) {
+      for (const side of ['usd', 'nat'] as const) {
+        const a = this[side][k] || (this[side][k] = []);
+        const b = o[side][k] || [];
+        if (!b.length) continue;
+        const out: Bar[] = []; let i = 0, j = 0;
+        const push = (x: Bar) => {
+          const l = out[out.length - 1];
+          if (l && l[0] === x[0]) {
+            const e: Bar = [l[0], l[1], Math.max(l[2], x[2]), Math.min(l[3], x[3]), x[4], l[5] + x[5], l[6] + x[6]];
+            out[out.length - 1] = e;
+          } else out.push(x);
+        };
+        while (i < a.length || j < b.length) {
+          if (j >= b.length || (i < a.length && a[i][0] <= b[j][0])) push(a[i++]); else push(b[j++]);
+        }
+        this[side][k] = out;
+      }
+    }
+    if (!this.lastUsd && o.lastUsd) this.lastUsd = o.lastUsd;
+    if (!this.lastNat && o.lastNat) this.lastNat = o.lastNat;
+  }
+
   /** After a full-history rebuild, fold in any live bars newer than the hist head (same-second prefers live). */
   mergeLiveTail(live: CandleSet) {
     for (const k of Object.keys(TF)) {

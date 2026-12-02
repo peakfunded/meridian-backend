@@ -18,7 +18,7 @@ export type HistBlob = {
   v: 1; id: string; savedAt: number;
   traderSwaps: number; traderBlock: number;
   candleSwaps: number; candleBlock: number;
-  complete?: boolean; walkedTo?: number;
+  complete?: boolean; walkedTo?: number; candleReady?: boolean; cv?: number; // cv=2: candles built without the out-of-order merge bug
   pos: [string, Pos][];
   candles: any;
   balOf?: [string, number][]; balOfAt?: number; balOfBlock?: number;
@@ -68,18 +68,21 @@ export class TradeCache {
     const hasCursor = complete || j.walkedTo != null;
     const walked = hasCursor ? (j.walkedTo || j.traderBlock || 0) : 0;
     p.histRewalk = !hasCursor;
+    if (j.cv !== 2) { p.candleState = undefined; p.candleBlock = 0; p.candleSwaps = 0; }
     p.traderSwaps = j.traderSwaps || j.pos.length;
     p.traderBlock = walked;
     p.traderState = complete ? 'ready' : 'partial';
     p.traderHot = Date.now();
-    if (j.candles) {
+    // Pre-v2 candle blobs may contain bars poisoned by old swaps merged into the newest bar: keep trader rows,
+    // drop the candles and let the walk rebuild them from creation.
+    if (j.candles && j.cv === 2) {
       const cs = CandleSet.from(j.candles);
       cs.keepAll = true;
       if (p.candles) cs.mergeLiveTail(p.candles);
       p.candles = cs;
       p.candleSwaps = j.candleSwaps || 0;
-      p.candleBlock = walked;
-      p.candleState = complete ? 'ready' : 'partial';
+      p.candleBlock = j.candleBlock || walked;
+      p.candleState = complete && j.candleReady ? 'ready' : 'partial';
       p.candleHot = Date.now();
     }
     if (j.balOf?.length) {
@@ -106,9 +109,10 @@ export class TradeCache {
         v: 1, id: p.id, savedAt: Date.now(),
         traderSwaps: p.traderSwaps || 0, traderBlock: walked,
         candleSwaps: p.candleSwaps || 0, candleBlock: p.candleBlock || walked,
-        complete, walkedTo: walked,
+        complete, walkedTo: walked, cv: 2,
         pos: [...p.pos.entries()],
-        candles: p.candles ? slim1s(p.candles.toJSON()) : null,
+        candleReady: p.candleState === 'ready',
+        candles: p.candles && p.candles.keepAll && (p.candleState === 'ready' || p.candleState === 'partial') ? slim1s(p.candles.toJSON()) : null,
         balOf: p.balOf ? [...p.balOf.entries()] : undefined,
         balOfAt: p.balOfAt, balOfBlock: p.balOfBlock,
       };
