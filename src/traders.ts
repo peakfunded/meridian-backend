@@ -45,7 +45,7 @@ export class TraderSync {
       if (blob) {
         this.cache.install(p, blob);
         cached++;
-        this.queueBalances(p, true);
+        if (!p.balOf?.size) this.queueBalances(p, true);
         if (this.stale(p) && !this.q.includes(p.id)) this.q.push(p.id);
       } else if (!this.q.includes(p.id)) this.q.push(p.id);
     }
@@ -68,7 +68,7 @@ export class TraderSync {
   private rssMb() { return process.memoryUsage().rss / 1e6; }
 
   private enqueueTargets() {
-    if (this.rssMb() > 400) return;
+    if (this.rssMb() > 360) return;
     for (const p of this.targets()) {
       if ((p.traderState === 'ready' || p.traderState === 'partial') && !this.stale(p) && p.candleState === 'ready') continue;
       if (!this.q.includes(p.id) && this.stats.running !== p.id) this.q.push(p.id);
@@ -105,7 +105,7 @@ export class TraderSync {
   private async loop() {
     this.busy = true;
     while (this.q.length) {
-      if (this.rssMb() > 400) { console.log('[traders] defer rebuild, rss', Math.round(this.rssMb()), 'MB'); break; }
+      if (this.rssMb() > 360) { console.log('[traders] defer rebuild, rss', Math.round(this.rssMb()), 'MB'); break; }
       const id = this.q.shift()!;
       const p = this.ix.pools.get(id);
       if (!p?.ready) continue;
@@ -187,6 +187,17 @@ export class TraderSync {
           if (p.traderState !== 'ready') p.traderState = into.size ? 'partial' : p.traderState;
           p.candleState = p.candleState === 'ready' ? 'ready' : 'partial';
         }
+        if (this.rssMb() > 450) {
+          console.log('[traders] pause walk, rss', Math.round(this.rssMb()), 'MB', p.id, 'at', b);
+          // Stay partial with a walkedTo cursor so we can resume; never mark complete.
+          p.traderState = into.size ? 'partial' : p.traderState;
+          p.candleState = 'partial';
+          p.traderBlock = walkT; p.candleBlock = walkC;
+          p.traderSwaps = swaps; p.candleSwaps = swaps;
+          if (rewalk) { p.pos = into; p.makers = new Set(into.keys()); }
+          if (p.candles !== hist) p.candles = hist;
+          return swaps;
+        }
         await sleep(20);
       }
       p.traderBlock = to;
@@ -242,9 +253,11 @@ export class TraderSync {
     const wallets = this.ix.topTraders(p, 'pnl', 200).map(t => t.wallet).filter(w => !excl.has(w));
     if (!wallets.length) return;
     const bal = p.balOf || (p.balOf = new Map());
-    for (let i = 0; i < wallets.length; i += 20) {
-      const chunk = wallets.slice(i, i + 20);
-      const res = await withPrio('live', () => rpcBatch(chunk.map(a => ['eth_call', [{ to: p.base, data: balanceOfData(a) }, 'latest']] as [string, unknown[]]), 8000, 10, 4));
+    // 4-wide batches: a 20-item public batch only ships when the 23 token bucket is full, so it
+    // starves behind a history walk and can hang balLoop indefinitely.
+    for (let i = 0; i < wallets.length; i += 4) {
+      const chunk = wallets.slice(i, i + 4);
+      const res = await withPrio('live', () => rpcBatch(chunk.map(a => ['eth_call', [{ to: p.base, data: balanceOfData(a) }, 'latest']] as [string, unknown[]]), 8000, 4, 2));
       for (let j = 0; j < chunk.length; j++) {
         const raw = res[j];
         if (typeof raw !== 'string' || raw === '0x') continue;
