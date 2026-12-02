@@ -79,6 +79,7 @@ export class TradeCache {
       const cs = CandleSet.from(j.candles);
       cs.keepAll = true;
       if (p.candles) cs.mergeLiveTail(p.candles);
+      cs.heal();
       p.candles = cs;
       p.candleSwaps = j.candleSwaps || 0;
       p.candleBlock = j.candleBlock || walked;

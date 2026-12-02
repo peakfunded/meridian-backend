@@ -77,6 +77,25 @@ export class CandleSet {
     if (!this.lastNat && o.lastNat) this.lastNat = o.lastNat;
   }
 
+  /** Series are continuous: a bar opens at the previous bar's close. Repair bars whose open drifted (stale lastUsd at a
+   *  restart seam) by more than 25%, widening high/low to include the corrected open. Returns repaired bar count. */
+  heal(): number {
+    let n = 0;
+    for (const k of Object.keys(TF)) {
+      for (const side of ['usd', 'nat'] as const) {
+        const a = this[side][k] || [];
+        for (let i = 1; i < a.length; i++) {
+          const pc = a[i - 1][4], b = a[i];
+          if (!(pc > 0) || !(b[1] > 0)) continue;
+          const r = b[1] / pc;
+          if (r > 0.8 && r < 1.25) continue;
+          b[1] = pc; if (pc > b[2]) b[2] = pc; if (pc < b[3]) b[3] = pc; n++;
+        }
+      }
+    }
+    return n;
+  }
+
   /** After a full-history rebuild, fold in any live bars newer than the hist head (same-second prefers live). */
   mergeLiveTail(live: CandleSet) {
     for (const k of Object.keys(TF)) {
@@ -95,6 +114,7 @@ export class CandleSet {
     }
     if (live.lastUsd) this.lastUsd = live.lastUsd;
     if (live.lastNat) this.lastNat = live.lastNat;
+    this.heal();
   }
 
   /** Continuous series: empty buckets are forward-filled with flat bars (o=h=l=c=previous close, volume 0).

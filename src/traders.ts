@@ -202,7 +202,7 @@ export class TraderSync {
           p.traderBlock = walkT; p.candleBlock = walkC;
           p.traderSwaps = swaps; p.candleSwaps = swaps;
           if (rewalk) { p.pos = into; p.makers = new Set(into.keys()); }
-          if (base) { base.absorb(hist); p.candles = base; } else if (!p.candles || !p.candles.keepAll) { hist.mergeLiveTail(p.candles || new CandleSet()); p.candles = hist; } else p.candles.absorb(hist);
+          if (base) { base.absorb(hist); base.heal(); p.candles = base; } else if (!p.candles || !p.candles.keepAll) { hist.mergeLiveTail(p.candles || new CandleSet()); p.candles = hist; } else p.candles.absorb(hist);
           return swaps;
         }
         await sleep(20);
@@ -212,7 +212,7 @@ export class TraderSync {
       p.histRewalk = false;
       this.ix.installPos(p, into, swaps, to);
       if (base) {
-        base.absorb(hist); p.candles = base;
+        base.absorb(hist); base.heal(); p.candles = base;
         p.candleState = 'ready'; p.candleSwaps = swaps; p.candleHot = Date.now(); p.candleBlock = to;
       } else this.ix.installCandles(p, hist, swaps, to);
     } finally {
